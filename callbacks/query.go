@@ -16,7 +16,7 @@ func Query(db *ormy.DB) {
 		BuildQuerySQL(db)
 
 		if !db.DryRun && db.Error == nil {
-			rows, err := db.Statement.ConnPool.QueryContext(db.Statement.Context, db.Statement.SQL.String(), db.Statement.Vars...)
+			rows, err := db.Statement.ConnPool.QueryContext(db.Statement.Context, db.Statement.SQLForExecution(), db.Statement.Vars...)
 			if err != nil {
 				db.AddError(err)
 				return

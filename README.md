@@ -68,6 +68,20 @@ within that context. Different values for SQL placeholders share a count.
 Use `ormy.WithQueryCounterConfig` to set a different threshold or record warnings
 in a test.
 
+### Finding a query's caller
+
+Set `QueryComments: true` in `ormy.Config` to append a [sqlcommenter](https://google.github.io/sqlcommenter/spec/)
+comment such as `/*caller='app%2Fusers.go%3A42'*/` to SQL sent to the database.
+The URL-encoded value is the source path and line reported by the logger.
+The option defaults to off because database logs may expose full build paths.
+With `PrepareStmt`, identical SQL from different call sites uses separate cache entries.
+
+Dry runs, query counts and the application logger still use the original SQL.
+Statements containing `/*`, `--` or (on MySQL) `#` are left alone, even inside string literals.
+SQL Server procedure names are passed through unchanged so the driver can bind arguments.
+PostgreSQL and MySQL group these queries across callers. Aggregated statistics
+can show a single example or omit the comment, so use individual query logs for attribution.
+
 ## Contributing
 
 Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run the tests and open a pull request, and [SECURITY.md](SECURITY.md) how to report a vulnerability privately. Issues labeled [good first issue](https://github.com/ormy-go/ormy/labels/good%20first%20issue) are a good place to start.

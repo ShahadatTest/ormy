@@ -102,7 +102,7 @@ func Create(config *Config) func(db *ormy.DB) {
 			}
 
 			rows, err := db.Statement.ConnPool.QueryContext(
-				db.Statement.Context, db.Statement.SQL.String(), db.Statement.Vars...,
+				db.Statement.Context, db.Statement.SQLForExecution(), db.Statement.Vars...,
 			)
 			if db.AddError(err) == nil {
 				defer func() {
@@ -119,7 +119,7 @@ func Create(config *Config) func(db *ormy.DB) {
 		}
 
 		result, err := db.Statement.ConnPool.ExecContext(
-			db.Statement.Context, db.Statement.SQL.String(), db.Statement.Vars...,
+			db.Statement.Context, db.Statement.SQLForExecution(), db.Statement.Vars...,
 		)
 		if err != nil {
 			db.AddError(err)

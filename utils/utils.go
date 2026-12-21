@@ -49,6 +49,11 @@ func callerFrame(skip int) runtime.Frame {
 	for i := 0; i < len; i++ {
 		// second return value is "more", not "ok"
 		frame, _ := frames.Next()
+		// A local driver checkout can sit outside gormSourceDir. SQL Server
+		// replaces the create and update callbacks with its own functions.
+		if frame.Function == "github.com/ormy-go/sqlserver.Create" || frame.Function == "github.com/ormy-go/sqlserver.Update" {
+			continue
+		}
 		if (!strings.HasPrefix(frame.File, gormSourceDir) ||
 			strings.HasSuffix(frame.File, "_test.go")) && !strings.HasSuffix(frame.File, ".gen.go") {
 			return frame

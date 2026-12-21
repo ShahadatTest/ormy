@@ -39,6 +39,9 @@ type Config struct {
 	NowFunc func() time.Time
 	// DryRun generate sql without execute
 	DryRun bool
+	// QueryComments adds the caller's file and line to SQL sent to the database.
+	// Off by default because source paths may appear in database logs.
+	QueryComments bool
 	// PrepareStmt executes the given query in cached statement
 	PrepareStmt bool
 	// PrepareStmt cache support LRU expired,

@@ -6,7 +6,7 @@ import (
 
 func RawExec(db *ormy.DB) {
 	if db.Error == nil && !db.DryRun {
-		result, err := db.Statement.ConnPool.ExecContext(db.Statement.Context, db.Statement.SQL.String(), db.Statement.Vars...)
+		result, err := db.Statement.ConnPool.ExecContext(db.Statement.Context, db.Statement.SQLForExecution(), db.Statement.Vars...)
 		if err != nil {
 			db.AddError(err)
 			return

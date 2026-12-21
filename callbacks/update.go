@@ -98,7 +98,7 @@ func Update(config *Config) func(db *ormy.DB) {
 
 		if !db.DryRun && db.Error == nil {
 			if ok, mode := hasReturning(db, supportReturning); ok {
-				if rows, err := db.Statement.ConnPool.QueryContext(db.Statement.Context, db.Statement.SQL.String(), db.Statement.Vars...); db.AddError(err) == nil {
+				if rows, err := db.Statement.ConnPool.QueryContext(db.Statement.Context, db.Statement.SQLForExecution(), db.Statement.Vars...); db.AddError(err) == nil {
 					defer func() {
 						if err := rows.Close(); err != nil {
 							_ = db.AddError(err)
@@ -115,7 +115,7 @@ func Update(config *Config) func(db *ormy.DB) {
 					}
 				}
 			} else {
-				result, err := db.Statement.ConnPool.ExecContext(db.Statement.Context, db.Statement.SQL.String(), db.Statement.Vars...)
+				result, err := db.Statement.ConnPool.ExecContext(db.Statement.Context, db.Statement.SQLForExecution(), db.Statement.Vars...)
 
 				if db.AddError(err) == nil {
 					db.RowsAffected, _ = result.RowsAffected()
