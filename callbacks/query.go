@@ -33,7 +33,6 @@ func Query(db *ormy.DB) {
 	}
 }
 
-//nolint:cyclop // inherited from gorm, to be split in #74
 func BuildQuerySQL(db *ormy.DB) {
 	if db.Statement.Schema != nil {
 		for _, c := range db.Statement.Schema.QueryClauses {
@@ -41,238 +40,284 @@ func BuildQuerySQL(db *ormy.DB) {
 		}
 	}
 
-	if db.Statement.SQL.Len() == 0 {
-		db.Statement.SQL.Grow(100)
-		clauseSelect := clause.Select{Distinct: db.Statement.Distinct}
-
-		if db.Statement.ReflectValue.Kind() == reflect.Struct && db.Statement.ReflectValue.Type() == db.Statement.Schema.ModelType {
-			var conds []clause.Expression
-			for _, primaryField := range db.Statement.Schema.PrimaryFields {
-				if v, isZero := primaryField.ValueOf(db.Statement.Context, db.Statement.ReflectValue); !isZero {
-					conds = append(conds, clause.Eq{Column: clause.Column{Table: db.Statement.Table, Name: primaryField.DBName}, Value: v})
-				}
-			}
-
-			if len(conds) > 0 {
-				db.Statement.AddConditions(conds...)
-			}
-		}
-
-		if len(db.Statement.Selects) > 0 {
-			clauseSelect.Columns = make([]clause.Column, len(db.Statement.Selects))
-			for idx, name := range db.Statement.Selects {
-				if db.Statement.Schema == nil {
-					clauseSelect.Columns[idx] = clause.Column{Name: name, Raw: true}
-				} else if f := db.Statement.Schema.LookUpField(name); f != nil {
-					clauseSelect.Columns[idx] = clause.Column{Name: f.DBName}
-				} else {
-					clauseSelect.Columns[idx] = clause.Column{Name: name, Raw: true}
-				}
-			}
-		} else if db.Statement.Schema != nil && len(db.Statement.Omits) > 0 {
-			selectColumns, _ := db.Statement.SelectAndOmitColumns(false, false)
-			clauseSelect.Columns = make([]clause.Column, 0, len(db.Statement.Schema.DBNames))
-			for _, dbName := range db.Statement.Schema.DBNames {
-				if v, ok := selectColumns[dbName]; (ok && v) || !ok {
-					clauseSelect.Columns = append(clauseSelect.Columns, clause.Column{Table: db.Statement.Table, Name: dbName})
-				}
-			}
-		} else if db.Statement.Schema != nil && db.Statement.ReflectValue.IsValid() {
-			queryFields := db.QueryFields
-			if !queryFields {
-				switch db.Statement.ReflectValue.Kind() {
-				case reflect.Struct:
-					queryFields = db.Statement.ReflectValue.Type() != db.Statement.Schema.ModelType
-				case reflect.Slice:
-					queryFields = db.Statement.ReflectValue.Type().Elem() != db.Statement.Schema.ModelType
-				}
-			}
-
-			if queryFields {
-				stmt := ormy.Statement{DB: db}
-				// smaller struct
-				if err := stmt.Parse(db.Statement.Dest); err == nil && (db.QueryFields || stmt.Schema.ModelType != db.Statement.Schema.ModelType) {
-					clauseSelect.Columns = make([]clause.Column, len(stmt.Schema.DBNames))
-
-					for idx, dbName := range stmt.Schema.DBNames {
-						clauseSelect.Columns[idx] = clause.Column{Table: db.Statement.Table, Name: dbName}
-					}
-				}
-			}
-		}
-
-		// inline joins
-		fromClause := clause.From{}
-		if v, ok := db.Statement.Clauses["FROM"].Expression.(clause.From); ok {
-			fromClause = v
-		}
-
-		if len(db.Statement.Joins) != 0 || len(fromClause.Joins) != 0 {
-			if len(db.Statement.Selects) == 0 && len(db.Statement.Omits) == 0 && db.Statement.Schema != nil {
-				clauseSelect.Columns = make([]clause.Column, len(db.Statement.Schema.DBNames))
-				for idx, dbName := range db.Statement.Schema.DBNames {
-					clauseSelect.Columns[idx] = clause.Column{Table: db.Statement.Table, Name: dbName}
-				}
-			}
-
-			specifiedRelationsName := map[string]string{clause.CurrentTable: clause.CurrentTable}
-			for _, join := range db.Statement.Joins {
-				if db.Statement.Schema != nil {
-					var isRelations bool // is relations or raw sql
-					var relations []*schema.Relationship
-					relation, ok := db.Statement.Schema.Relationships.Relations[join.Name]
-					if ok {
-						isRelations = true
-						relations = append(relations, relation)
-					} else {
-						// handle nested join like "Manager.Company"
-						nestedJoinNames := strings.Split(join.Name, ".")
-						if len(nestedJoinNames) > 1 {
-							isNestedJoin := true
-							guessNestedRelations := make([]*schema.Relationship, 0, len(nestedJoinNames))
-							currentRelations := db.Statement.Schema.Relationships.Relations
-							for _, relname := range nestedJoinNames {
-								// incomplete match, only treated as raw sql
-								if relation, ok = currentRelations[relname]; ok {
-									guessNestedRelations = append(guessNestedRelations, relation)
-									currentRelations = relation.FieldSchema.Relationships.Relations
-								} else {
-									isNestedJoin = false
-									break
-								}
-							}
-
-							if isNestedJoin {
-								isRelations = true
-								relations = guessNestedRelations
-							}
-						}
-					}
-
-					if isRelations {
-						genJoinClause := func(joinType clause.JoinType, tableAliasName string, parentTableName string, relation *schema.Relationship) clause.Join {
-							columnStmt := ormy.Statement{
-								Table: tableAliasName, DB: db, Schema: relation.FieldSchema,
-								Selects: join.Selects, Omits: join.Omits,
-							}
-
-							selectColumns, restricted := columnStmt.SelectAndOmitColumns(false, false)
-							for _, s := range relation.FieldSchema.DBNames {
-								if v, ok := selectColumns[s]; (ok && v) || (!ok && !restricted) {
-									clauseSelect.Columns = append(clauseSelect.Columns, clause.Column{
-										Table: tableAliasName,
-										Name:  s,
-										Alias: utils.NestedRelationName(tableAliasName, s),
-									})
-								}
-							}
-
-							if join.Expression != nil {
-								return clause.Join{
-									Type:       join.JoinType,
-									Expression: join.Expression,
-								}
-							}
-
-							exprs := make([]clause.Expression, len(relation.References))
-							for idx, ref := range relation.References {
-								if ref.OwnPrimaryKey {
-									exprs[idx] = clause.Eq{
-										Column: clause.Column{Table: parentTableName, Name: ref.PrimaryKey.DBName},
-										Value:  clause.Column{Table: tableAliasName, Name: ref.ForeignKey.DBName},
-									}
-								} else {
-									if ref.PrimaryValue == "" {
-										exprs[idx] = clause.Eq{
-											Column: clause.Column{Table: parentTableName, Name: ref.ForeignKey.DBName},
-											Value:  clause.Column{Table: tableAliasName, Name: ref.PrimaryKey.DBName},
-										}
-									} else {
-										exprs[idx] = clause.Eq{
-											Column: clause.Column{Table: tableAliasName, Name: ref.ForeignKey.DBName},
-											Value:  ref.PrimaryValue,
-										}
-									}
-								}
-							}
-
-							{
-								onStmt := ormy.Statement{Table: tableAliasName, DB: db, Clauses: map[string]clause.Clause{}}
-								for _, c := range relation.FieldSchema.QueryClauses {
-									onStmt.AddClause(c)
-								}
-
-								if join.On != nil {
-									onStmt.AddClause(join.On)
-								}
-
-								if cs, ok := onStmt.Clauses["WHERE"]; ok {
-									if where, ok := cs.Expression.(clause.Where); ok {
-										where.Build(&onStmt)
-
-										if onSQL := onStmt.SQL.String(); onSQL != "" {
-											vars := onStmt.Vars
-											for idx, v := range vars {
-												bindvar := strings.Builder{}
-												onStmt.Vars = vars[0 : idx+1]
-												db.Dialector.BindVarTo(&bindvar, &onStmt, v)
-												onSQL = strings.Replace(onSQL, bindvar.String(), "?", 1)
-											}
-
-											exprs = append(exprs, clause.Expr{SQL: onSQL, Vars: vars})
-										}
-									}
-								}
-							}
-
-							return clause.Join{
-								Type:  joinType,
-								Table: clause.Table{Name: relation.FieldSchema.Table, Alias: tableAliasName},
-								ON:    clause.Where{Exprs: exprs},
-							}
-						}
-
-						parentTableName := clause.CurrentTable
-						for idx, rel := range relations {
-							// joins table alias like "Manager, Company, Manager__Company"
-							curAliasName := rel.Name
-							if parentTableName != clause.CurrentTable {
-								curAliasName = utils.NestedRelationName(parentTableName, curAliasName)
-							}
-
-							if _, ok := specifiedRelationsName[curAliasName]; !ok {
-								aliasName := curAliasName
-								if idx == len(relations)-1 && join.Alias != "" {
-									aliasName = join.Alias
-								}
-
-								fromClause.Joins = append(fromClause.Joins, genJoinClause(join.JoinType, aliasName, specifiedRelationsName[parentTableName], rel))
-								specifiedRelationsName[curAliasName] = aliasName
-							}
-
-							parentTableName = curAliasName
-						}
-					} else {
-						fromClause.Joins = append(fromClause.Joins, clause.Join{
-							Expression: clause.NamedExpr{SQL: join.Name, Vars: join.Conds},
-						})
-					}
-				} else {
-					fromClause.Joins = append(fromClause.Joins, clause.Join{
-						Expression: clause.NamedExpr{SQL: join.Name, Vars: join.Conds},
-					})
-				}
-			}
-
-			db.Statement.AddClause(fromClause)
-		} else {
-			db.Statement.AddClauseIfNotExists(clause.From{})
-		}
-
-		db.Statement.AddClauseIfNotExists(clauseSelect)
-
-		db.Statement.Build(db.Statement.BuildClauses...)
+	if db.Statement.SQL.Len() != 0 {
+		return
 	}
+
+	db.Statement.SQL.Grow(100)
+	addDestConditions(db.Statement)
+	clauseSelect := clause.Select{Distinct: db.Statement.Distinct, Columns: queryColumns(db)}
+
+	// inline joins
+	fromClause, _ := db.Statement.Clauses["FROM"].Expression.(clause.From)
+	if len(db.Statement.Joins) != 0 || len(fromClause.Joins) != 0 {
+		if len(db.Statement.Selects) == 0 && len(db.Statement.Omits) == 0 && db.Statement.Schema != nil {
+			clauseSelect.Columns = tableColumns(db.Statement.Table, db.Statement.Schema.DBNames)
+		}
+
+		joins := joinBuilder{
+			db: db, joins: fromClause.Joins, columns: clauseSelect.Columns,
+			aliases: map[string]string{clause.CurrentTable: clause.CurrentTable},
+		}
+		for idx := range db.Statement.Joins {
+			joins.add(idx)
+		}
+		fromClause.Joins, clauseSelect.Columns = joins.joins, joins.columns
+
+		db.Statement.AddClause(fromClause)
+	} else {
+		db.Statement.AddClauseIfNotExists(clause.From{})
+	}
+
+	db.Statement.AddClauseIfNotExists(clauseSelect)
+
+	db.Statement.Build(db.Statement.BuildClauses...)
+}
+
+// addDestConditions limits the query to the primary key set in the struct it reads into.
+func addDestConditions(stmt *ormy.Statement) {
+	if stmt.ReflectValue.Kind() != reflect.Struct || stmt.ReflectValue.Type() != stmt.Schema.ModelType {
+		return
+	}
+
+	var conds []clause.Expression
+	for _, primaryField := range stmt.Schema.PrimaryFields {
+		if v, isZero := primaryField.ValueOf(stmt.Context, stmt.ReflectValue); !isZero {
+			conds = append(conds, clause.Eq{Column: clause.Column{Table: stmt.Table, Name: primaryField.DBName}, Value: v})
+		}
+	}
+
+	if len(conds) > 0 {
+		stmt.AddConditions(conds...)
+	}
+}
+
+// queryColumns returns the columns of a query without joins, nil for all of them.
+func queryColumns(db *ormy.DB) []clause.Column {
+	stmt := db.Statement
+	switch {
+	case len(stmt.Selects) > 0:
+		return selectsColumns(stmt)
+	case stmt.Schema == nil:
+		return nil
+	case len(stmt.Omits) > 0:
+		selectColumns, _ := stmt.SelectAndOmitColumns(false, false)
+		columns := make([]clause.Column, 0, len(stmt.Schema.DBNames))
+		for _, dbName := range stmt.Schema.DBNames {
+			if isSelected(selectColumns, false, dbName) {
+				columns = append(columns, clause.Column{Table: stmt.Table, Name: dbName})
+			}
+		}
+		return columns
+	case stmt.ReflectValue.IsValid():
+		return destColumns(db)
+	}
+	return nil
+}
+
+func selectsColumns(stmt *ormy.Statement) []clause.Column {
+	columns := make([]clause.Column, len(stmt.Selects))
+	for idx, name := range stmt.Selects {
+		columns[idx] = clause.Column{Name: name, Raw: true}
+		if stmt.Schema != nil {
+			if f := stmt.Schema.LookUpField(name); f != nil {
+				columns[idx] = clause.Column{Name: f.DBName}
+			}
+		}
+	}
+	return columns
+}
+
+// destColumns returns the columns of the struct the query reads into, if QueryFields asks for them or the struct isn't
+// the model (a smaller struct).
+func destColumns(db *ormy.DB) []clause.Column {
+	queryFields := db.QueryFields
+	if !queryFields {
+		switch db.Statement.ReflectValue.Kind() {
+		case reflect.Struct:
+			queryFields = db.Statement.ReflectValue.Type() != db.Statement.Schema.ModelType
+		case reflect.Slice:
+			queryFields = db.Statement.ReflectValue.Type().Elem() != db.Statement.Schema.ModelType
+		}
+	}
+	if !queryFields {
+		return nil
+	}
+
+	stmt := ormy.Statement{DB: db}
+	if err := stmt.Parse(db.Statement.Dest); err == nil && (db.QueryFields || stmt.Schema.ModelType != db.Statement.Schema.ModelType) {
+		return tableColumns(db.Statement.Table, stmt.Schema.DBNames)
+	}
+	return nil
+}
+
+func tableColumns(table string, dbNames []string) []clause.Column {
+	columns := make([]clause.Column, len(dbNames))
+	for idx, dbName := range dbNames {
+		columns[idx] = clause.Column{Table: table, Name: dbName}
+	}
+	return columns
+}
+
+// joinBuilder collects the joins of a query and the columns they select.
+type joinBuilder struct {
+	db      *ormy.DB
+	joins   []clause.Join
+	columns []clause.Column
+	aliases map[string]string // table aliases by relation path, like "Manager__Company"
+}
+
+// add adds the statement's join at index: a relation, relations nested like "Manager.Company", or raw SQL.
+// It takes an index because the type of Statement.Joins has no exported name.
+func (b *joinBuilder) add(index int) {
+	join := b.db.Statement.Joins[index]
+	relations := joinRelations(b.db.Statement.Schema, join.Name)
+	if len(relations) == 0 {
+		b.joins = append(b.joins, clause.Join{
+			Expression: clause.NamedExpr{SQL: join.Name, Vars: join.Conds},
+		})
+		return
+	}
+
+	parentTableName := clause.CurrentTable
+	for idx, rel := range relations {
+		// joins table alias like "Manager, Company, Manager__Company"
+		curAliasName := rel.Name
+		if parentTableName != clause.CurrentTable {
+			curAliasName = utils.NestedRelationName(parentTableName, curAliasName)
+		}
+
+		if _, ok := b.aliases[curAliasName]; !ok {
+			aliasName := curAliasName
+			if idx == len(relations)-1 && join.Alias != "" {
+				aliasName = join.Alias
+			}
+
+			b.addRelation(index, aliasName, b.aliases[parentTableName], rel)
+			b.aliases[curAliasName] = aliasName
+		}
+
+		parentTableName = curAliasName
+	}
+}
+
+// joinRelations returns the relations a join goes through, none if its name is raw SQL.
+func joinRelations(s *schema.Schema, name string) []*schema.Relationship {
+	if s == nil {
+		return nil
+	}
+	if relation, ok := s.Relationships.Relations[name]; ok {
+		return []*schema.Relationship{relation}
+	}
+
+	// handle nested join like "Manager.Company"
+	names := strings.Split(name, ".")
+	relations := make([]*schema.Relationship, 0, len(names))
+	currentRelations := s.Relationships.Relations
+	for _, relname := range names {
+		relation, ok := currentRelations[relname]
+		if !ok {
+			return nil // incomplete match, only treated as raw sql
+		}
+		relations = append(relations, relation)
+		currentRelations = relation.FieldSchema.Relationships.Relations
+	}
+	return relations
+}
+
+// addRelation joins the table of one relation and selects its columns.
+func (b *joinBuilder) addRelation(index int, tableAliasName, parentTableName string, relation *schema.Relationship) {
+	join := b.db.Statement.Joins[index]
+	columnStmt := ormy.Statement{
+		Table: tableAliasName, DB: b.db, Schema: relation.FieldSchema,
+		Selects: join.Selects, Omits: join.Omits,
+	}
+
+	selectColumns, restricted := columnStmt.SelectAndOmitColumns(false, false)
+	for _, s := range relation.FieldSchema.DBNames {
+		if isSelected(selectColumns, restricted, s) {
+			b.columns = append(b.columns, clause.Column{
+				Table: tableAliasName,
+				Name:  s,
+				Alias: utils.NestedRelationName(tableAliasName, s),
+			})
+		}
+	}
+
+	if join.Expression != nil {
+		b.joins = append(b.joins, clause.Join{
+			Type:       join.JoinType,
+			Expression: join.Expression,
+		})
+		return
+	}
+
+	exprs := joinReferences(relation, tableAliasName, parentTableName)
+	if on, ok := b.joinConditions(relation, tableAliasName, join.On); ok {
+		exprs = append(exprs, on)
+	}
+	b.joins = append(b.joins, clause.Join{
+		Type:  join.JoinType,
+		Table: clause.Table{Name: relation.FieldSchema.Table, Alias: tableAliasName},
+		ON:    clause.Where{Exprs: exprs},
+	})
+}
+
+// joinReferences returns the conditions that match the foreign keys of a joined relation.
+func joinReferences(relation *schema.Relationship, tableAliasName, parentTableName string) []clause.Expression {
+	exprs := make([]clause.Expression, len(relation.References))
+	for idx, ref := range relation.References {
+		switch {
+		case ref.OwnPrimaryKey:
+			exprs[idx] = clause.Eq{
+				Column: clause.Column{Table: parentTableName, Name: ref.PrimaryKey.DBName},
+				Value:  clause.Column{Table: tableAliasName, Name: ref.ForeignKey.DBName},
+			}
+		case ref.PrimaryValue == "":
+			exprs[idx] = clause.Eq{
+				Column: clause.Column{Table: parentTableName, Name: ref.ForeignKey.DBName},
+				Value:  clause.Column{Table: tableAliasName, Name: ref.PrimaryKey.DBName},
+			}
+		default:
+			exprs[idx] = clause.Eq{
+				Column: clause.Column{Table: tableAliasName, Name: ref.ForeignKey.DBName},
+				Value:  ref.PrimaryValue,
+			}
+		}
+	}
+	return exprs
+}
+
+// joinConditions returns the conditions of the joined schema (such as soft delete) and of the join itself.
+func (b *joinBuilder) joinConditions(relation *schema.Relationship, tableAliasName string, on *clause.Where) (expr clause.Expr, ok bool) {
+	onStmt := ormy.Statement{Table: tableAliasName, DB: b.db, Clauses: map[string]clause.Clause{}}
+	for _, c := range relation.FieldSchema.QueryClauses {
+		onStmt.AddClause(c)
+	}
+
+	if on != nil {
+		onStmt.AddClause(on)
+	}
+
+	where, ok := onStmt.Clauses["WHERE"].Expression.(clause.Where)
+	if !ok {
+		return expr, false
+	}
+	where.Build(&onStmt)
+
+	onSQL := onStmt.SQL.String()
+	if onSQL == "" {
+		return expr, false
+	}
+
+	vars := onStmt.Vars
+	for idx, v := range vars {
+		bindvar := strings.Builder{}
+		onStmt.Vars = vars[0 : idx+1]
+		b.db.BindVarTo(&bindvar, &onStmt, v)
+		onSQL = strings.Replace(onSQL, bindvar.String(), "?", 1)
+	}
+	return clause.Expr{SQL: onSQL, Vars: vars}, true
 }
 
 func Preload(db *ormy.DB) {

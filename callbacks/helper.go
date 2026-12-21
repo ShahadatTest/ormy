@@ -1,11 +1,14 @@
 package callbacks
 
 import (
+	"database/sql"
 	"reflect"
 	"sort"
+	"time"
 
 	"github.com/ormy-go/ormy"
 	"github.com/ormy-go/ormy/clause"
+	"github.com/ormy-go/ormy/schema"
 )
 
 // ConvertMapToValuesForCreate convert map to values
@@ -40,10 +43,7 @@ func ConvertMapToValuesForCreate(stmt *ormy.Statement, mapValue map[string]inter
 }
 
 // ConvertSliceOfMapToValuesForCreate convert slice of map to values
-//nolint:cyclop // inherited from gorm, to be split in #74
 func ConvertSliceOfMapToValuesForCreate(stmt *ormy.Statement, mapValues []map[string]interface{}) (values clause.Values) {
-	columns := make([]string, 0, len(mapValues))
-
 	// when the length of mapValues is zero,return directly here
 	// no need to call stmt.SelectAndOmitColumns method
 	if len(mapValues) == 0 {
@@ -51,33 +51,8 @@ func ConvertSliceOfMapToValuesForCreate(stmt *ormy.Statement, mapValues []map[st
 		return
 	}
 
-	var (
-		result                    = make(map[string][]interface{}, len(mapValues))
-		selectColumns, restricted = stmt.SelectAndOmitColumns(true, false)
-	)
+	columns, result := collectMapColumns(stmt, mapValues)
 
-	for idx, mapValue := range mapValues {
-		for k, v := range mapValue {
-			if stmt.Schema != nil {
-				if field := stmt.Schema.LookUpField(k); field != nil {
-					k = field.DBName
-				}
-			}
-
-			if _, ok := result[k]; !ok {
-				if v, ok := selectColumns[k]; (ok && v) || (!ok && !restricted) {
-					result[k] = make([]interface{}, len(mapValues))
-					columns = append(columns, k)
-				} else {
-					continue
-				}
-			}
-
-			result[k][idx] = v
-		}
-	}
-
-	sort.Strings(columns)
 	values.Values = make([][]interface{}, len(mapValues))
 	values.Columns = make([]clause.Column, len(columns))
 	for idx, column := range columns {
@@ -94,6 +69,56 @@ func ConvertSliceOfMapToValuesForCreate(stmt *ormy.Statement, mapValues []map[st
 	return
 }
 
+// collectMapColumns returns the sorted names of the selected columns in mapValues, and the value of each map by column.
+func collectMapColumns(stmt *ormy.Statement, mapValues []map[string]interface{}) (columns []string, result map[string][]interface{}) {
+	selectColumns, restricted := stmt.SelectAndOmitColumns(true, false)
+	columns = make([]string, 0, len(mapValues))
+	result = make(map[string][]interface{}, len(mapValues))
+
+	for idx, mapValue := range mapValues {
+		for k, v := range mapValue {
+			if stmt.Schema != nil {
+				if field := stmt.Schema.LookUpField(k); field != nil {
+					k = field.DBName
+				}
+			}
+
+			if _, ok := result[k]; !ok {
+				if !isSelected(selectColumns, restricted, k) {
+					continue
+				}
+				result[k] = make([]interface{}, len(mapValues))
+				columns = append(columns, k)
+			}
+
+			result[k][idx] = v
+		}
+	}
+
+	sort.Strings(columns)
+	return columns, result
+}
+
+// isSelected reports whether Select and Omit, as read by SelectAndOmitColumns, leave the column in.
+func isSelected(selectColumns map[string]bool, restricted bool, name string) bool {
+	v, ok := selectColumns[name]
+	return (ok && v) || (!ok && !restricted)
+}
+
+// autoUpdateTimeValue returns now in the unit of an auto update time field.
+func autoUpdateTimeValue(field *schema.Field, now time.Time) interface{} {
+	switch field.AutoUpdateTime {
+	case schema.UnixNanosecond:
+		return now.UnixNano()
+	case schema.UnixMillisecond:
+		return now.UnixMilli()
+	case schema.UnixSecond:
+		return now.Unix()
+	default:
+		return now
+	}
+}
+
 func hasReturning(tx *ormy.DB, supportReturning bool) (bool, ormy.ScanMode) {
 	if supportReturning {
 		if c, ok := tx.Statement.Clauses["RETURNING"]; ok {
@@ -105,6 +130,23 @@ func hasReturning(tx *ormy.DB, supportReturning bool) (bool, ormy.ScanMode) {
 		}
 	}
 	return false, 0
+}
+
+// queryReturning runs the statement as a query and lets scan read the rows it returns.
+func queryReturning(db *ormy.DB, scan func(rows *sql.Rows)) {
+	rows, err := db.Statement.ConnPool.QueryContext(db.Statement.Context, db.Statement.SQLForExecution(), db.Statement.Vars...)
+	if db.AddError(err) != nil {
+		return
+	}
+	defer func() {
+		db.AddError(rows.Close())
+	}()
+
+	scan(rows)
+
+	if db.Statement.Result != nil {
+		db.Statement.Result.RowsAffected = db.RowsAffected
+	}
 }
 
 func checkMissingWhereConditions(db *ormy.DB) {

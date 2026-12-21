@@ -119,7 +119,6 @@ func (m Migrator) GetQueryAndExecTx() (queryTx, execTx *ormy.DB) {
 }
 
 // AutoMigrate auto migrate values
-//nolint:cyclop // inherited from gorm, to be split in #74
 func (m Migrator) AutoMigrate(values ...interface{}) error {
 	for _, value := range m.ReorderModels(values, true) {
 		queryTx, execTx := m.GetQueryAndExecTx()
@@ -127,82 +126,106 @@ func (m Migrator) AutoMigrate(values ...interface{}) error {
 			if err := execTx.Migrator().CreateTable(value); err != nil {
 				return err
 			}
-		} else {
-			if err := m.RunWithValue(value, func(stmt *ormy.Statement) error {
-				if stmt.Schema == nil {
-					return errors.New("failed to get schema")
-				}
+		} else if err := m.migrateTable(value, queryTx, execTx); err != nil {
+			return err
+		}
+	}
 
-				columnTypes, err := queryTx.Migrator().ColumnTypes(value)
-				if err != nil {
-					return err
-				}
-				var (
-					parseIndexes          = stmt.Schema.ParseIndexes()
-					parseCheckConstraints = stmt.Schema.ParseCheckConstraints()
-				)
-				for _, dbName := range stmt.Schema.DBNames {
-					var foundColumn ormy.ColumnType
+	return nil
+}
 
-					for _, columnType := range columnTypes {
-						if columnType.Name() == dbName {
-							foundColumn = columnType
-							break
-						}
-					}
+// migrateTable adds what the existing table of value lacks.
+func (m Migrator) migrateTable(value interface{}, queryTx, execTx *ormy.DB) error {
+	return m.RunWithValue(value, func(stmt *ormy.Statement) error {
+		if stmt.Schema == nil {
+			return errors.New("failed to get schema")
+		}
 
-					if foundColumn == nil {
-						// not found, add column
-						if err = execTx.Migrator().AddColumn(value, dbName); err != nil {
-							return err
-						}
-					} else {
-						// found, smartly migrate
-						field := stmt.Schema.FieldsByDBName[dbName]
-						if err = execTx.Migrator().MigrateColumn(value, field, foundColumn); err != nil {
-							return err
-						}
-					}
-				}
+		columnTypes, err := queryTx.Migrator().ColumnTypes(value)
+		if err != nil {
+			return err
+		}
 
-				if !m.DB.DisableForeignKeyConstraintWhenMigrating && !m.DB.IgnoreRelationshipsWhenMigrating {
-					for _, rel := range stmt.Schema.Relationships.Relations {
-						if rel.Field.IgnoreMigration {
-							continue
-						}
-						if constraint := rel.ParseConstraint(); constraint != nil &&
-							constraint.Schema == stmt.Schema && !queryTx.Migrator().HasConstraint(value, constraint.Name) {
-							if err := execTx.Migrator().CreateConstraint(value, constraint.Name); err != nil {
-								return err
-							}
-						}
-					}
-				}
+		// ParseIndexes also marks the fields that have a unique index, so it runs before the columns are migrated.
+		parseIndexes := stmt.Schema.ParseIndexes()
+		var constraints []string
+		for _, constraint := range m.parseConstraints(stmt.Schema) {
+			constraints = append(constraints, constraint.Name)
+		}
+		for _, chk := range stmt.Schema.ParseCheckConstraints() {
+			constraints = append(constraints, chk.Name)
+		}
 
-				for _, chk := range parseCheckConstraints {
-					if !queryTx.Migrator().HasConstraint(value, chk.Name) {
-						if err := execTx.Migrator().CreateConstraint(value, chk.Name); err != nil {
-							return err
-						}
-					}
-				}
+		if err := migrateColumns(value, stmt.Schema, columnTypes, execTx); err != nil {
+			return err
+		}
 
-				for _, idx := range parseIndexes {
-					if !queryTx.Migrator().HasIndex(value, idx.Name) {
-						if err := execTx.Migrator().CreateIndex(value, idx.Name); err != nil {
-							return err
-						}
-					}
-				}
+		return createMissing(value, constraints, parseIndexes, queryTx, execTx)
+	})
+}
 
-				return nil
-			}); err != nil {
+// createMissing creates the constraints and indexes that the table of value doesn't have.
+func createMissing(value interface{}, constraints []string, indexes []*schema.Index, queryTx, execTx *ormy.DB) error {
+	for _, name := range constraints {
+		if !queryTx.Migrator().HasConstraint(value, name) {
+			if err := execTx.Migrator().CreateConstraint(value, name); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, idx := range indexes {
+		if !queryTx.Migrator().HasIndex(value, idx.Name) {
+			if err := execTx.Migrator().CreateIndex(value, idx.Name); err != nil {
 				return err
 			}
 		}
 	}
 
 	return nil
+}
+
+// migrateColumns adds the missing columns and migrates the ones that changed.
+func migrateColumns(value interface{}, s *schema.Schema, columnTypes []ormy.ColumnType, execTx *ormy.DB) error {
+	for _, dbName := range s.DBNames {
+		var foundColumn ormy.ColumnType
+
+		for _, columnType := range columnTypes {
+			if columnType.Name() == dbName {
+				foundColumn = columnType
+				break
+			}
+		}
+
+		var err error
+		if foundColumn == nil {
+			// not found, add column
+			err = execTx.Migrator().AddColumn(value, dbName)
+		} else {
+			// found, smartly migrate
+			err = execTx.Migrator().MigrateColumn(value, s.FieldsByDBName[dbName], foundColumn)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// parseConstraints returns the foreign key constraints that belong to the table of s, none if they are disabled.
+func (m Migrator) parseConstraints(s *schema.Schema) (constraints []*schema.Constraint) {
+	if m.DB.DisableForeignKeyConstraintWhenMigrating || m.DB.IgnoreRelationshipsWhenMigrating {
+		return nil
+	}
+	for _, rel := range s.Relationships.Relations {
+		if rel.Field.IgnoreMigration {
+			continue
+		}
+		if constraint := rel.ParseConstraint(); constraint != nil && constraint.Schema == s {
+			constraints = append(constraints, constraint)
+		}
+	}
+	return constraints
 }
 
 // GetTables returns tables
@@ -213,107 +236,114 @@ func (m Migrator) GetTables() (tableList []string, err error) {
 }
 
 // CreateTable create table in database for values
-//nolint:cyclop // inherited from gorm, to be split in #74
 func (m Migrator) CreateTable(values ...interface{}) error {
 	for _, value := range m.ReorderModels(values, false) {
-		tx := m.DB.Session(&ormy.Session{})
-		if err := m.RunWithValue(value, func(stmt *ormy.Statement) (err error) {
-			if stmt.Schema == nil {
-				return errors.New("failed to get schema")
-			}
-
-			var (
-				createTableSQL          = "CREATE TABLE ? ("
-				values                  = []interface{}{m.CurrentTable(stmt)}
-				hasPrimaryKeyInDataType bool
-			)
-
-			for _, dbName := range stmt.Schema.DBNames {
-				field := stmt.Schema.FieldsByDBName[dbName]
-				if !field.IgnoreMigration {
-					createTableSQL += "? ?"
-					hasPrimaryKeyInDataType = hasPrimaryKeyInDataType || strings.Contains(strings.ToUpper(m.DataTypeOf(field)), "PRIMARY KEY")
-					values = append(values, clause.Column{Name: dbName}, m.DB.Migrator().FullDataTypeOf(field))
-					createTableSQL += ","
-				}
-			}
-
-			if !hasPrimaryKeyInDataType && len(stmt.Schema.PrimaryFields) > 0 {
-				createTableSQL += "PRIMARY KEY ?,"
-				primaryKeys := make([]interface{}, 0, len(stmt.Schema.PrimaryFields))
-				for _, field := range stmt.Schema.PrimaryFields {
-					primaryKeys = append(primaryKeys, clause.Column{Name: field.DBName})
-				}
-
-				values = append(values, primaryKeys)
-			}
-
-			for _, idx := range stmt.Schema.ParseIndexes() {
-				if m.CreateIndexAfterCreateTable {
-					defer func(value interface{}, name string) {
-						if err == nil {
-							err = tx.Migrator().CreateIndex(value, name)
-						}
-					}(value, idx.Name)
-				} else {
-					if idx.Class != "" {
-						createTableSQL += idx.Class + " "
-					}
-					createTableSQL += "INDEX ? ?"
-
-					if idx.Comment != "" {
-						createTableSQL += fmt.Sprintf(" COMMENT '%s'", idx.Comment)
-					}
-
-					if idx.Option != "" {
-						createTableSQL += " " + idx.Option
-					}
-
-					createTableSQL += ","
-					values = append(values, clause.Column{Name: idx.Name}, tx.Migrator().(BuildIndexOptionsInterface).BuildIndexOptions(idx.Fields, stmt))
-				}
-			}
-
-			if !m.DB.DisableForeignKeyConstraintWhenMigrating && !m.DB.IgnoreRelationshipsWhenMigrating {
-				for _, rel := range stmt.Schema.Relationships.Relations {
-					if rel.Field.IgnoreMigration {
-						continue
-					}
-					if constraint := rel.ParseConstraint(); constraint != nil {
-						if constraint.Schema == stmt.Schema {
-							sql, vars := constraint.Build()
-							createTableSQL += sql + ","
-							values = append(values, vars...)
-						}
-					}
-				}
-			}
-
-			for _, uni := range stmt.Schema.ParseUniqueConstraints() {
-				createTableSQL += "CONSTRAINT ? UNIQUE (?),"
-				values = append(values, clause.Column{Name: uni.Name}, clause.Expr{SQL: stmt.Quote(uni.Field.DBName)})
-			}
-
-			for _, chk := range stmt.Schema.ParseCheckConstraints() {
-				createTableSQL += "CONSTRAINT ? CHECK (?),"
-				values = append(values, clause.Column{Name: chk.Name}, clause.Expr{SQL: chk.Constraint})
-			}
-
-			createTableSQL = strings.TrimSuffix(createTableSQL, ",")
-
-			createTableSQL += ")"
-
-			if tableOption, ok := m.DB.Get("gorm:table_options"); ok {
-				createTableSQL += fmt.Sprint(tableOption)
-			}
-
-			err = tx.Exec(createTableSQL, values...).Error
-			return err
-		}); err != nil {
+		if err := m.createTable(value); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (m Migrator) createTable(value interface{}) error {
+	tx := m.DB.Session(&ormy.Session{})
+	return m.RunWithValue(value, func(stmt *ormy.Statement) error {
+		if stmt.Schema == nil {
+			return errors.New("failed to get schema")
+		}
+
+		table := tableDefinition{values: []interface{}{m.CurrentTable(stmt)}}
+		m.defineColumns(&table, stmt.Schema)
+
+		indexes := stmt.Schema.ParseIndexes()
+		if !m.CreateIndexAfterCreateTable {
+			defineIndexes(&table, indexes, stmt, tx)
+		}
+
+		m.defineConstraints(&table, stmt)
+
+		createTableSQL := "CREATE TABLE ? (" + strings.TrimSuffix(table.sql, ",") + ")"
+		if tableOption, ok := m.DB.Get("gorm:table_options"); ok {
+			createTableSQL += fmt.Sprint(tableOption)
+		}
+
+		if err := tx.Exec(createTableSQL, table.values...).Error; err != nil {
+			return err
+		}
+
+		if m.CreateIndexAfterCreateTable {
+			for i := len(indexes) - 1; i >= 0; i-- { // last one first, the order gorm creates them in
+				if err := tx.Migrator().CreateIndex(value, indexes[i].Name); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// tableDefinition collects what goes between the parentheses of a CREATE TABLE, and the statement's values.
+type tableDefinition struct {
+	sql    string
+	values []interface{}
+}
+
+func (t *tableDefinition) add(sql string, values ...interface{}) {
+	t.sql += sql + ","
+	t.values = append(t.values, values...)
+}
+
+// defineColumns adds the columns, and the primary key unless a column's data type has it.
+func (m Migrator) defineColumns(table *tableDefinition, s *schema.Schema) {
+	hasPrimaryKeyInDataType := false
+	for _, dbName := range s.DBNames {
+		field := s.FieldsByDBName[dbName]
+		if !field.IgnoreMigration {
+			hasPrimaryKeyInDataType = hasPrimaryKeyInDataType || strings.Contains(strings.ToUpper(m.DataTypeOf(field)), "PRIMARY KEY")
+			table.add("? ?", clause.Column{Name: dbName}, m.DB.Migrator().FullDataTypeOf(field))
+		}
+	}
+
+	if !hasPrimaryKeyInDataType && len(s.PrimaryFields) > 0 {
+		primaryKeys := make([]interface{}, 0, len(s.PrimaryFields))
+		for _, field := range s.PrimaryFields {
+			primaryKeys = append(primaryKeys, clause.Column{Name: field.DBName})
+		}
+		var columns interface{} = primaryKeys // one value: the list of columns
+		table.add("PRIMARY KEY ?", columns)
+	}
+}
+
+func defineIndexes(table *tableDefinition, indexes []*schema.Index, stmt *ormy.Statement, tx *ormy.DB) {
+	for _, idx := range indexes {
+		sql := "INDEX ? ?"
+		if idx.Class != "" {
+			sql = idx.Class + " " + sql
+		}
+		if idx.Comment != "" {
+			sql += fmt.Sprintf(" COMMENT '%s'", idx.Comment)
+		}
+		if idx.Option != "" {
+			sql += " " + idx.Option
+		}
+		table.add(sql, clause.Column{Name: idx.Name}, tx.Migrator().(BuildIndexOptionsInterface).BuildIndexOptions(idx.Fields, stmt))
+	}
+}
+
+// defineConstraints adds the foreign key, unique and check constraints.
+func (m Migrator) defineConstraints(table *tableDefinition, stmt *ormy.Statement) {
+	for _, constraint := range m.parseConstraints(stmt.Schema) {
+		sql, vars := constraint.Build()
+		table.add(sql, vars...)
+	}
+
+	for _, uni := range stmt.Schema.ParseUniqueConstraints() {
+		table.add("CONSTRAINT ? UNIQUE (?)", clause.Column{Name: uni.Name}, clause.Expr{SQL: stmt.Quote(uni.Field.DBName)})
+	}
+
+	for _, chk := range stmt.Schema.ParseCheckConstraints() {
+		table.add("CONSTRAINT ? CHECK (?)", clause.Column{Name: chk.Name}, clause.Expr{SQL: chk.Constraint})
+	}
 }
 
 // DropTable drop table for values
@@ -468,7 +498,6 @@ func (m Migrator) RenameColumn(value interface{}, oldName, newName string) error
 }
 
 // MigrateColumn migrate column
-//nolint:cyclop // inherited from gorm, to be split in #74
 func (m Migrator) MigrateColumn(value interface{}, field *schema.Field, columnType ormy.ColumnType) error {
 	if field.IgnoreMigration {
 		return nil
@@ -477,130 +506,101 @@ func (m Migrator) MigrateColumn(value interface{}, field *schema.Field, columnTy
 	// found, smart migrate
 	fullDataType := strings.TrimSpace(strings.ToLower(m.DB.Migrator().FullDataTypeOf(field).SQL))
 	realDataType := strings.ToLower(columnType.DatabaseTypeName())
-	var (
-		alterColumn bool
-		isSameType  = fullDataType == realDataType
-	)
 
-	if !field.PrimaryKey {
-		// check type
-		if !strings.HasPrefix(fullDataType, realDataType) {
-			// check type aliases
-			aliases := m.DB.Migrator().GetTypeAliases(realDataType)
-			for _, alias := range aliases {
-				if strings.HasPrefix(fullDataType, alias) {
-					isSameType = true
-					break
-				}
-			}
-
-			if !isSameType {
-				alterColumn = true
-			}
-		}
-	}
-
-	if !isSameType {
-		// check size
-		if length, ok := columnType.Length(); length != int64(field.Size) {
-			if length > 0 && field.Size > 0 {
-				alterColumn = true
-			} else {
-				// has size in data type and not equal
-				// Since the following code is frequently called in the for loop, reg optimization is needed here
-				matches2 := regFullDataType.FindAllStringSubmatch(fullDataType, -1)
-				if !field.PrimaryKey &&
-					(len(matches2) == 1 && matches2[0][1] != fmt.Sprint(length) && ok) {
-					alterColumn = true
-				}
-			}
-		}
-	}
-
-	// check precision
-	if (realDataType == "decimal" || realDataType == "numeric") &&
-		regexp.MustCompile(realDataType+`\(.*\)`).FindString(fullDataType) != "" { // if realDataType has no precision,ignore
-		precision, scale, ok := columnType.DecimalSize()
-		if !ok {
-			// Unconstrained numeric columns can report an unknown precision.
-			if columnTypeName, ok := columnType.ColumnType(); ok && strings.EqualFold(columnTypeName, realDataType) {
-				alterColumn = true
-			}
-		} else {
-			if !strings.HasPrefix(fullDataType, fmt.Sprintf("%s(%d,%d)", realDataType, precision, scale)) &&
-				!strings.HasPrefix(fullDataType, fmt.Sprintf("%s(%d)", realDataType, precision)) {
-				alterColumn = true
-			}
-		}
-	} else {
-		if precision, _, ok := columnType.DecimalSize(); ok && int64(field.Precision) != precision {
-			if regexp.MustCompile(fmt.Sprintf("[^0-9]%d[^0-9]", field.Precision)).MatchString(m.DataTypeOf(field)) {
-				alterColumn = true
-			}
-		}
-	}
-
-	// check nullable
-	if nullable, ok := columnType.Nullable(); ok && nullable == field.NotNull {
-		// not primary key & current database is non-nullable(to be nullable)
-		if !field.PrimaryKey && !nullable {
-			alterColumn = true
-		}
-	}
-
-	// check default value
-	if !field.PrimaryKey {
-		currentDefaultNotNull := field.HasDefaultValue && (field.DefaultValueInterface != nil || !strings.EqualFold(field.DefaultValue, "NULL"))
-		dv, dvNotNull := columnType.DefaultValue()
-		if dvNotNull && !currentDefaultNotNull {
-			// default value -> null
-			alterColumn = true
-		} else if !dvNotNull && currentDefaultNotNull {
-			// null -> default value
-			alterColumn = true
-		} else if currentDefaultNotNull || dvNotNull {
-			switch field.GORMDataType {
-			case schema.Time:
-				if !strings.EqualFold(strings.TrimSuffix(dv, "()"), strings.TrimSuffix(field.DefaultValue, "()")) {
-					alterColumn = true
-				}
-			case schema.Bool:
-				v1, _ := strconv.ParseBool(dv)
-				v2, _ := strconv.ParseBool(field.DefaultValue)
-				if v1 != v2 {
-					alterColumn = true
-				}
-			case schema.String:
-				if dv != field.DefaultValue && dv != strings.Trim(field.DefaultValue, "'\"") {
-					alterColumn = true
-				}
-			default:
-				if dv != field.DefaultValue {
-					alterColumn = true
-				}
-			}
-		}
-	}
-
-	// check comment
-	if comment, ok := columnType.Comment(); ok && comment != field.Comment {
-		// not primary key
-		if !field.PrimaryKey {
-			alterColumn = true
-		}
-	}
-
-	if alterColumn {
+	if m.typeChanged(field, columnType, fullDataType, realDataType) ||
+		m.precisionChanged(field, columnType, fullDataType, realDataType) ||
+		(!field.PrimaryKey && (nullableChanged(field, columnType) || defaultChanged(field, columnType) || commentChanged(field, columnType))) {
 		if err := m.DB.Migrator().AlterColumn(value, field.DBName); err != nil {
 			return err
 		}
 	}
 
-	if err := m.DB.Migrator().MigrateColumnUnique(value, field, columnType); err != nil {
-		return err
+	return m.DB.Migrator().MigrateColumnUnique(value, field, columnType)
+}
+
+// typeChanged compares the type and size of the field with its column.
+func (m Migrator) typeChanged(field *schema.Field, columnType ormy.ColumnType, fullDataType, realDataType string) bool {
+	if fullDataType == realDataType {
+		return false
 	}
 
-	return nil
+	if !field.PrimaryKey && !strings.HasPrefix(fullDataType, realDataType) {
+		// check type aliases
+		for _, alias := range m.DB.Migrator().GetTypeAliases(realDataType) {
+			if strings.HasPrefix(fullDataType, alias) {
+				return false
+			}
+		}
+		return true
+	}
+	return sizeChanged(field, columnType, fullDataType)
+}
+
+func sizeChanged(field *schema.Field, columnType ormy.ColumnType, fullDataType string) bool {
+	length, ok := columnType.Length()
+	if length == int64(field.Size) {
+		return false
+	}
+	if length > 0 && field.Size > 0 {
+		return true
+	}
+	// has size in data type and not equal
+	// Since the following code is frequently called in the for loop, reg optimization is needed here
+	matches2 := regFullDataType.FindAllStringSubmatch(fullDataType, -1)
+	return !field.PrimaryKey && len(matches2) == 1 && matches2[0][1] != fmt.Sprint(length) && ok
+}
+
+func (m Migrator) precisionChanged(field *schema.Field, columnType ormy.ColumnType, fullDataType, realDataType string) bool {
+	precision, scale, ok := columnType.DecimalSize()
+
+	if (realDataType == "decimal" || realDataType == "numeric") &&
+		regexp.MustCompile(realDataType+`\(.*\)`).FindString(fullDataType) != "" { // if realDataType has no precision,ignore
+		if !ok {
+			// Unconstrained numeric columns can report an unknown precision.
+			columnTypeName, ok := columnType.ColumnType()
+			return ok && strings.EqualFold(columnTypeName, realDataType)
+		}
+		return !strings.HasPrefix(fullDataType, fmt.Sprintf("%s(%d,%d)", realDataType, precision, scale)) &&
+			!strings.HasPrefix(fullDataType, fmt.Sprintf("%s(%d)", realDataType, precision))
+	}
+
+	return ok && int64(field.Precision) != precision &&
+		regexp.MustCompile(fmt.Sprintf("[^0-9]%d[^0-9]", field.Precision)).MatchString(m.DataTypeOf(field))
+}
+
+// nullableChanged reports whether a non-nullable column has to become nullable. The reverse isn't migrated.
+func nullableChanged(field *schema.Field, columnType ormy.ColumnType) bool {
+	nullable, ok := columnType.Nullable()
+	return ok && !nullable && !field.NotNull
+}
+
+func defaultChanged(field *schema.Field, columnType ormy.ColumnType) bool {
+	currentDefaultNotNull := field.HasDefaultValue && (field.DefaultValueInterface != nil || !strings.EqualFold(field.DefaultValue, "NULL"))
+	dv, dvNotNull := columnType.DefaultValue()
+	if dvNotNull != currentDefaultNotNull {
+		return true // default value -> null, or null -> default value
+	}
+	if !dvNotNull {
+		return false
+	}
+
+	switch field.GORMDataType {
+	case schema.Time:
+		return !strings.EqualFold(strings.TrimSuffix(dv, "()"), strings.TrimSuffix(field.DefaultValue, "()"))
+	case schema.Bool:
+		v1, _ := strconv.ParseBool(dv)
+		v2, _ := strconv.ParseBool(field.DefaultValue)
+		return v1 != v2
+	case schema.String:
+		return dv != field.DefaultValue && dv != strings.Trim(field.DefaultValue, "'\"")
+	default:
+		return dv != field.DefaultValue
+	}
+}
+
+func commentChanged(field *schema.Field, columnType ormy.ColumnType) bool {
+	comment, ok := columnType.Comment()
+	return ok && comment != field.Comment
 }
 
 func (m Migrator) MigrateColumnUnique(value interface{}, field *schema.Field, columnType ormy.ColumnType) error {
@@ -925,108 +925,128 @@ func (m Migrator) CurrentDatabase() (name string) {
 }
 
 // ReorderModels reorder models according to constraint dependencies
-//nolint:cyclop // inherited from gorm, to be split in #74
 func (m Migrator) ReorderModels(values []interface{}, autoAdd bool) (results []interface{}) {
-	type Dependency struct {
-		*ormy.Statement
-		Depends []*schema.Schema
-	}
-
-	var (
-		modelNames, orderedModelNames []string
-		orderedModelNamesMap          = map[string]bool{}
-		parsedSchemas                 = map[*schema.Schema]bool{}
-		valuesMap                     = map[string]Dependency{}
-		insertIntoOrderedList         func(name string)
-		parseDependence               func(value interface{}, addToList bool)
-	)
-
-	parseDependence = func(value interface{}, addToList bool) {
-		dep := Dependency{
-			Statement: &ormy.Statement{DB: m.DB, Dest: value},
-		}
-		beDependedOn := map[*schema.Schema]bool{}
-		// support for special table name
-		if err := dep.ParseWithSpecialTableName(value, m.DB.Statement.Table); err != nil {
-			m.DB.Logger.Error(context.Background(), "failed to parse value %#v, got error %v", value, err)
-		}
-		if _, ok := parsedSchemas[dep.Statement.Schema]; ok {
-			return
-		}
-		parsedSchemas[dep.Statement.Schema] = true
-
-		if !m.DB.IgnoreRelationshipsWhenMigrating {
-			for _, rel := range dep.Schema.Relationships.Relations {
-				if rel.Field.IgnoreMigration {
-					continue
-				}
-				if c := rel.ParseConstraint(); c != nil && c.Schema == dep.Statement.Schema && c.Schema != c.ReferenceSchema {
-					dep.Depends = append(dep.Depends, c.ReferenceSchema)
-				}
-
-				if rel.Type == schema.HasOne || rel.Type == schema.HasMany {
-					beDependedOn[rel.FieldSchema] = true
-				}
-
-				if rel.JoinTable != nil {
-					// append join value
-					defer func(rel *schema.Relationship, joinValue interface{}) {
-						if !beDependedOn[rel.FieldSchema] {
-							dep.Depends = append(dep.Depends, rel.FieldSchema)
-						} else {
-							fieldValue := reflect.New(rel.FieldSchema.ModelType).Interface()
-							parseDependence(fieldValue, autoAdd)
-						}
-						parseDependence(joinValue, autoAdd)
-					}(rel, reflect.New(rel.JoinTable.ModelType).Interface())
-				}
-			}
-		}
-
-		valuesMap[dep.Schema.Table] = dep
-
-		if addToList {
-			modelNames = append(modelNames, dep.Schema.Table)
-		}
-	}
-
-	insertIntoOrderedList = func(name string) {
-		if _, ok := orderedModelNamesMap[name]; ok {
-			return // avoid loop
-		}
-		orderedModelNamesMap[name] = true
-
-		if autoAdd {
-			dep := valuesMap[name]
-			for _, d := range dep.Depends {
-				if _, ok := valuesMap[d.Table]; ok {
-					insertIntoOrderedList(d.Table)
-				} else {
-					parseDependence(reflect.New(d.ModelType).Interface(), autoAdd)
-					insertIntoOrderedList(d.Table)
-				}
-			}
-		}
-
-		orderedModelNames = append(orderedModelNames, name)
+	o := modelOrderer{
+		db: m.DB, autoAdd: autoAdd,
+		parsedSchemas: map[*schema.Schema]bool{},
+		models:        map[string]modelDependency{},
+		orderedNames:  map[string]bool{},
 	}
 
 	for _, value := range values {
 		if v, ok := value.(string); ok {
 			results = append(results, v)
 		} else {
-			parseDependence(value, true)
+			o.parse(value, true)
 		}
 	}
 
-	for _, name := range modelNames {
-		insertIntoOrderedList(name)
+	for _, name := range o.names {
+		o.insert(name)
 	}
 
-	for _, name := range orderedModelNames {
-		results = append(results, valuesMap[name].Statement.Dest)
+	for _, name := range o.ordered {
+		results = append(results, o.models[name].Dest)
 	}
 	return
+}
+
+type modelDependency struct {
+	*ormy.Statement
+	depends []*schema.Schema
+}
+
+// modelOrderer orders models so that each comes after the ones it depends on.
+type modelOrderer struct {
+	db            *ormy.DB
+	autoAdd       bool // also add the models that the given ones depend on
+	parsedSchemas map[*schema.Schema]bool
+	models        map[string]modelDependency // by table name
+	names         []string
+	ordered       []string
+	orderedNames  map[string]bool
+}
+
+func (o *modelOrderer) parse(value interface{}, addToList bool) {
+	dep := modelDependency{
+		Statement: &ormy.Statement{DB: o.db, Dest: value},
+	}
+	// support for special table name
+	if err := dep.ParseWithSpecialTableName(value, o.db.Statement.Table); err != nil {
+		o.db.Logger.Error(context.Background(), "failed to parse value %#v, got error %v", value, err)
+	}
+	if _, ok := o.parsedSchemas[dep.Schema]; ok {
+		return
+	}
+	o.parsedSchemas[dep.Schema] = true
+
+	var related []interface{}
+	if !o.db.IgnoreRelationshipsWhenMigrating {
+		dep.depends, related = parseRelations(dep.Schema)
+	}
+
+	o.models[dep.Schema.Table] = dep
+
+	if addToList {
+		o.names = append(o.names, dep.Schema.Table)
+	}
+
+	for _, model := range related {
+		o.parse(model, o.autoAdd)
+	}
+}
+
+// parseRelations returns the schemas that s has foreign keys to, and new values of the models that its many to many
+// relations bring along: the join tables, and the related models that also have a foreign key to s.
+func parseRelations(s *schema.Schema) (depends []*schema.Schema, related []interface{}) {
+	var many2many []*schema.Relationship
+	beDependedOn := map[*schema.Schema]bool{}
+
+	for _, rel := range s.Relationships.Relations {
+		if rel.Field.IgnoreMigration {
+			continue
+		}
+		if c := rel.ParseConstraint(); c != nil && c.Schema == s && c.Schema != c.ReferenceSchema {
+			depends = append(depends, c.ReferenceSchema)
+		}
+		if rel.Type == schema.HasOne || rel.Type == schema.HasMany {
+			beDependedOn[rel.FieldSchema] = true
+		}
+
+		if rel.JoinTable != nil {
+			many2many = append(many2many, rel)
+		}
+	}
+
+	return depends, many2ManyModels(many2many, beDependedOn)
+}
+
+func many2ManyModels(rels []*schema.Relationship, beDependedOn map[*schema.Schema]bool) (models []interface{}) {
+	for _, rel := range rels {
+		if beDependedOn[rel.FieldSchema] {
+			models = append(models, reflect.New(rel.FieldSchema.ModelType).Interface())
+		}
+		models = append(models, reflect.New(rel.JoinTable.ModelType).Interface())
+	}
+	return models
+}
+
+func (o *modelOrderer) insert(name string) {
+	if _, ok := o.orderedNames[name]; ok {
+		return // avoid loop
+	}
+	o.orderedNames[name] = true
+
+	if o.autoAdd {
+		for _, d := range o.models[name].depends {
+			if _, ok := o.models[d.Table]; !ok {
+				o.parse(reflect.New(d.ModelType).Interface(), o.autoAdd)
+			}
+			o.insert(d.Table)
+		}
+	}
+
+	o.ordered = append(o.ordered, name)
 }
 
 // CurrentTable returns current statement's table expression

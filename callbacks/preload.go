@@ -182,89 +182,20 @@ func preloadDB(db *ormy.DB, reflectValue reflect.Value, dest interface{}) *ormy.
 	return tx
 }
 
-//nolint:cyclop // inherited from gorm, to be split in #74
 func preload(tx *ormy.DB, rel *schema.Relationship, conds []interface{}, preloads map[string][]interface{}) error {
 	var (
-		reflectValue     = tx.Statement.ReflectValue
-		relForeignKeys   []string
-		relForeignFields []*schema.Field
-		foreignFields    []*schema.Field
-		foreignValues    [][]interface{}
-		identityMap      = map[string][]reflect.Value{}
-		inlineConds      []interface{}
+		reflectValue = tx.Statement.ReflectValue
+		keys         *preloadKeys
+		err          error
 	)
 
 	if rel.JoinTable != nil {
-		var (
-			joinForeignFields    = make([]*schema.Field, 0, len(rel.References))
-			joinRelForeignFields = make([]*schema.Field, 0, len(rel.References))
-			joinForeignKeys      = make([]string, 0, len(rel.References))
-		)
-
-		for _, ref := range rel.References {
-			if ref.OwnPrimaryKey {
-				joinForeignKeys = append(joinForeignKeys, ref.ForeignKey.DBName)
-				joinForeignFields = append(joinForeignFields, ref.ForeignKey)
-				foreignFields = append(foreignFields, ref.PrimaryKey)
-			} else if ref.PrimaryValue != "" {
-				tx = tx.Where(clause.Eq{Column: ref.ForeignKey.DBName, Value: ref.PrimaryValue})
-			} else {
-				joinRelForeignFields = append(joinRelForeignFields, ref.ForeignKey)
-				relForeignKeys = append(relForeignKeys, ref.PrimaryKey.DBName)
-				relForeignFields = append(relForeignFields, ref.PrimaryKey)
-			}
-		}
-
-		joinIdentityMap, joinForeignValues := schema.GetIdentityFieldValuesMap(tx.Statement.Context, reflectValue, foreignFields)
-		if len(joinForeignValues) == 0 {
-			return nil
-		}
-
-		joinResults := rel.JoinTable.MakeSlice().Elem()
-		column, values := schema.ToQueryValues(clause.CurrentTable, joinForeignKeys, joinForeignValues)
-		if err := tx.Where(clause.IN{Column: column, Values: values}).Find(joinResults.Addr().Interface()).Error; err != nil {
-			return err
-		}
-
-		// convert join identity map to relation identity map
-		fieldValues := make([]interface{}, len(joinForeignFields))
-		joinFieldValues := make([]interface{}, len(joinRelForeignFields))
-		for i := 0; i < joinResults.Len(); i++ {
-			joinIndexValue := joinResults.Index(i)
-			for idx, field := range joinForeignFields {
-				fieldValues[idx], _ = field.ValueOf(tx.Statement.Context, joinIndexValue)
-			}
-
-			for idx, field := range joinRelForeignFields {
-				joinFieldValues[idx], _ = field.ValueOf(tx.Statement.Context, joinIndexValue)
-			}
-
-			if results, ok := joinIdentityMap[utils.ToStringKey(fieldValues...)]; ok {
-				joinKey := utils.ToStringKey(joinFieldValues...)
-				identityMap[joinKey] = append(identityMap[joinKey], results...)
-			}
-		}
-
-		_, foreignValues = schema.GetIdentityFieldValuesMap(tx.Statement.Context, joinResults, joinRelForeignFields)
+		tx, keys, err = joinTablePreloadKeys(tx, rel, reflectValue)
 	} else {
-		for _, ref := range rel.References {
-			if ref.OwnPrimaryKey {
-				relForeignKeys = append(relForeignKeys, ref.ForeignKey.DBName)
-				relForeignFields = append(relForeignFields, ref.ForeignKey)
-				foreignFields = append(foreignFields, ref.PrimaryKey)
-			} else if ref.PrimaryValue != "" {
-				tx = tx.Where(clause.Eq{Column: ref.ForeignKey.DBName, Value: ref.PrimaryValue})
-			} else {
-				relForeignKeys = append(relForeignKeys, ref.PrimaryKey.DBName)
-				relForeignFields = append(relForeignFields, ref.PrimaryKey)
-				foreignFields = append(foreignFields, ref.ForeignKey)
-			}
-		}
-
-		identityMap, foreignValues = schema.GetIdentityFieldValuesMap(tx.Statement.Context, reflectValue, foreignFields)
-		if len(foreignValues) == 0 {
-			return nil
-		}
+		tx, keys = relationPreloadKeys(tx, rel, reflectValue)
+	}
+	if keys == nil || err != nil {
+		return err
 	}
 
 	// nested preload
@@ -273,80 +204,190 @@ func preload(tx *ormy.DB, rel *schema.Relationship, conds []interface{}, preload
 	}
 
 	reflectResults := rel.FieldSchema.MakeSlice().Elem()
-	column, values := schema.ToQueryValues(clause.CurrentTable, relForeignKeys, foreignValues)
+	if tx, err = findPreloaded(tx, keys, conds, reflectResults); err != nil {
+		return err
+	}
 
-	if len(values) != 0 {
-		tx = tx.Model(reflectResults.Addr().Interface()).Where(clause.IN{Column: column, Values: values})
+	clearRelation(tx, rel, reflectValue)
+	return assignPreloaded(tx, rel, keys, reflectResults)
+}
 
-		for _, cond := range conds {
-			if fc, ok := cond.(func(*ormy.DB) *ormy.DB); ok {
-				tx = fc(tx)
-			} else {
-				inlineConds = append(inlineConds, cond)
-			}
-		}
+// preloadKeys tells which related records to load, and which of the loaded records they belong to.
+type preloadKeys struct {
+	columns     []string // of the related table
+	fields      []*schema.Field
+	values      [][]interface{}
+	identityMap map[string][]reflect.Value
+}
 
-		if len(inlineConds) > 0 {
-			tx = tx.Where(inlineConds[0], inlineConds[1:]...)
-		}
+// relationPreloadKeys returns nil keys if there is nothing to load.
+func relationPreloadKeys(tx *ormy.DB, rel *schema.Relationship, reflectValue reflect.Value) (*ormy.DB, *preloadKeys) {
+	var (
+		keys          preloadKeys
+		foreignFields []*schema.Field
+	)
 
-		if err := tx.Find(reflectResults.Addr().Interface()).Error; err != nil {
-			return err
+	for _, ref := range rel.References {
+		switch {
+		case ref.OwnPrimaryKey:
+			keys.columns = append(keys.columns, ref.ForeignKey.DBName)
+			keys.fields = append(keys.fields, ref.ForeignKey)
+			foreignFields = append(foreignFields, ref.PrimaryKey)
+		case ref.PrimaryValue != "":
+			tx = tx.Where(clause.Eq{Column: ref.ForeignKey.DBName, Value: ref.PrimaryValue})
+		default:
+			keys.columns = append(keys.columns, ref.PrimaryKey.DBName)
+			keys.fields = append(keys.fields, ref.PrimaryKey)
+			foreignFields = append(foreignFields, ref.ForeignKey)
 		}
 	}
 
-	fieldValues := make([]interface{}, len(relForeignFields))
+	keys.identityMap, keys.values = schema.GetIdentityFieldValuesMap(tx.Statement.Context, reflectValue, foreignFields)
+	if len(keys.values) == 0 {
+		return tx, nil
+	}
+	return tx, &keys
+}
 
-	// clean up old values before preloading
-	switch reflectValue.Kind() {
-	case reflect.Struct:
+// joinTablePreloadKeys reads the join table to find the keys. It returns nil keys if there is nothing to load.
+func joinTablePreloadKeys(tx *ormy.DB, rel *schema.Relationship, reflectValue reflect.Value) (*ormy.DB, *preloadKeys, error) {
+	var (
+		keys                 preloadKeys
+		foreignFields        []*schema.Field
+		joinForeignFields    = make([]*schema.Field, 0, len(rel.References))
+		joinRelForeignFields = make([]*schema.Field, 0, len(rel.References))
+		joinForeignKeys      = make([]string, 0, len(rel.References))
+	)
+
+	for _, ref := range rel.References {
+		switch {
+		case ref.OwnPrimaryKey:
+			joinForeignKeys = append(joinForeignKeys, ref.ForeignKey.DBName)
+			joinForeignFields = append(joinForeignFields, ref.ForeignKey)
+			foreignFields = append(foreignFields, ref.PrimaryKey)
+		case ref.PrimaryValue != "":
+			tx = tx.Where(clause.Eq{Column: ref.ForeignKey.DBName, Value: ref.PrimaryValue})
+		default:
+			joinRelForeignFields = append(joinRelForeignFields, ref.ForeignKey)
+			keys.columns = append(keys.columns, ref.PrimaryKey.DBName)
+			keys.fields = append(keys.fields, ref.PrimaryKey)
+		}
+	}
+
+	joinIdentityMap, joinForeignValues := schema.GetIdentityFieldValuesMap(tx.Statement.Context, reflectValue, foreignFields)
+	if len(joinForeignValues) == 0 {
+		return tx, nil, nil
+	}
+
+	joinResults := rel.JoinTable.MakeSlice().Elem()
+	column, values := schema.ToQueryValues(clause.CurrentTable, joinForeignKeys, joinForeignValues)
+	if err := tx.Where(clause.IN{Column: column, Values: values}).Find(joinResults.Addr().Interface()).Error; err != nil {
+		return tx, nil, err
+	}
+
+	// convert join identity map to relation identity map
+	keys.identityMap = map[string][]reflect.Value{}
+	for i := 0; i < joinResults.Len(); i++ {
+		joinIndexValue := joinResults.Index(i)
+		if results, ok := joinIdentityMap[fieldsKey(tx, joinForeignFields, joinIndexValue)]; ok {
+			joinKey := fieldsKey(tx, joinRelForeignFields, joinIndexValue)
+			keys.identityMap[joinKey] = append(keys.identityMap[joinKey], results...)
+		}
+	}
+
+	_, keys.values = schema.GetIdentityFieldValuesMap(tx.Statement.Context, joinResults, joinRelForeignFields)
+	return tx, &keys, nil
+}
+
+// fieldsKey returns the identity map key of record for its values in fields.
+func fieldsKey(tx *ormy.DB, fields []*schema.Field, record reflect.Value) string {
+	values := make([]interface{}, len(fields))
+	for idx, field := range fields {
+		values[idx], _ = field.ValueOf(tx.Statement.Context, record)
+	}
+	return utils.ToStringKey(values...)
+}
+
+// findPreloaded loads the related records with the given keys into reflectResults.
+func findPreloaded(tx *ormy.DB, keys *preloadKeys, conds []interface{}, reflectResults reflect.Value) (*ormy.DB, error) {
+	column, values := schema.ToQueryValues(clause.CurrentTable, keys.columns, keys.values)
+	if len(values) == 0 {
+		return tx, nil
+	}
+
+	tx = tx.Model(reflectResults.Addr().Interface()).Where(clause.IN{Column: column, Values: values})
+
+	var inlineConds []interface{}
+	for _, cond := range conds {
+		if fc, ok := cond.(func(*ormy.DB) *ormy.DB); ok {
+			tx = fc(tx)
+		} else {
+			inlineConds = append(inlineConds, cond)
+		}
+	}
+
+	if len(inlineConds) > 0 {
+		tx = tx.Where(inlineConds[0], inlineConds[1:]...)
+	}
+
+	return tx, tx.Find(reflectResults.Addr().Interface()).Error
+}
+
+// clearRelation cleans up old values before preloading
+func clearRelation(tx *ormy.DB, rel *schema.Relationship, reflectValue reflect.Value) {
+	clearRecord := func(record reflect.Value) {
+		var empty reflect.Value
 		switch rel.Type {
 		case schema.HasMany, schema.Many2Many:
-			tx.AddError(rel.Field.Set(tx.Statement.Context, reflectValue, reflect.MakeSlice(rel.Field.IndirectFieldType, 0, 10).Interface()))
+			empty = reflect.MakeSlice(rel.Field.IndirectFieldType, 0, 10)
 		default:
-			tx.AddError(rel.Field.Set(tx.Statement.Context, reflectValue, reflect.New(rel.Field.FieldType).Interface()))
+			empty = reflect.New(rel.Field.FieldType)
 		}
-	case reflect.Slice, reflect.Array:
-		for i := 0; i < reflectValue.Len(); i++ {
-			switch rel.Type {
-			case schema.HasMany, schema.Many2Many:
-				tx.AddError(rel.Field.Set(tx.Statement.Context, reflectValue.Index(i), reflect.MakeSlice(rel.Field.IndirectFieldType, 0, 10).Interface()))
-			default:
-				tx.AddError(rel.Field.Set(tx.Statement.Context, reflectValue.Index(i), reflect.New(rel.Field.FieldType).Interface()))
-			}
-		}
+		tx.AddError(rel.Field.Set(tx.Statement.Context, record, empty.Interface()))
 	}
 
+	switch reflectValue.Kind() {
+	case reflect.Struct:
+		clearRecord(reflectValue)
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < reflectValue.Len(); i++ {
+			clearRecord(reflectValue.Index(i))
+		}
+	}
+}
+
+// assignPreloaded sets the related records in the records they belong to.
+func assignPreloaded(tx *ormy.DB, rel *schema.Relationship, keys *preloadKeys, reflectResults reflect.Value) error {
 	for i := 0; i < reflectResults.Len(); i++ {
 		elem := reflectResults.Index(i)
-		for idx, field := range relForeignFields {
-			fieldValues[idx], _ = field.ValueOf(tx.Statement.Context, elem)
-		}
-
-		datas, ok := identityMap[utils.ToStringKey(fieldValues...)]
+		datas, ok := keys.identityMap[fieldsKey(tx, keys.fields, elem)]
 		if !ok {
 			return fmt.Errorf("failed to assign association %#v, make sure foreign fields exists", elem.Interface())
 		}
 
 		for _, data := range datas {
-			reflectFieldValue := rel.Field.ReflectValueOf(tx.Statement.Context, data)
-			if reflectFieldValue.Kind() == reflect.Ptr && reflectFieldValue.IsNil() {
-				reflectFieldValue.Set(reflect.New(rel.Field.FieldType.Elem()))
-			}
-
-			reflectFieldValue = reflect.Indirect(reflectFieldValue)
-			switch reflectFieldValue.Kind() {
-			case reflect.Struct:
-				tx.AddError(rel.Field.Set(tx.Statement.Context, data, elem.Interface()))
-			case reflect.Slice, reflect.Array:
-				if reflectFieldValue.Type().Elem().Kind() == reflect.Ptr {
-					tx.AddError(rel.Field.Set(tx.Statement.Context, data, reflect.Append(reflectFieldValue, elem).Interface()))
-				} else {
-					tx.AddError(rel.Field.Set(tx.Statement.Context, data, reflect.Append(reflectFieldValue, elem.Elem()).Interface()))
-				}
-			}
+			assignRelated(tx, rel, data, elem)
 		}
 	}
 
 	return tx.Error
+}
+
+// assignRelated sets elem as the relation of data, or adds it to a relation that holds a slice.
+func assignRelated(tx *ormy.DB, rel *schema.Relationship, data, elem reflect.Value) {
+	reflectFieldValue := rel.Field.ReflectValueOf(tx.Statement.Context, data)
+	if reflectFieldValue.Kind() == reflect.Pointer && reflectFieldValue.IsNil() {
+		reflectFieldValue.Set(reflect.New(rel.Field.FieldType.Elem()))
+	}
+
+	reflectFieldValue = reflect.Indirect(reflectFieldValue)
+	switch reflectFieldValue.Kind() {
+	case reflect.Struct:
+		tx.AddError(rel.Field.Set(tx.Statement.Context, data, elem.Interface()))
+	case reflect.Slice, reflect.Array:
+		if reflectFieldValue.Type().Elem().Kind() != reflect.Pointer {
+			elem = elem.Elem()
+		}
+		tx.AddError(rel.Field.Set(tx.Statement.Context, data, reflect.Append(reflectFieldValue, elem).Interface()))
+	}
 }

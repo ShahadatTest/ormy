@@ -1,6 +1,7 @@
 package callbacks
 
 import (
+	"database/sql"
 	"reflect"
 	"strings"
 
@@ -23,94 +24,99 @@ func BeforeDelete(db *ormy.DB) {
 	}
 }
 
-//nolint:cyclop // inherited from gorm, to be split in #74
 func DeleteBeforeAssociations(db *ormy.DB) {
-	if db.Error == nil && db.Statement.Schema != nil {
-		selectColumns, restricted := db.Statement.SelectAndOmitColumns(true, false)
-		if !restricted {
-			return
+	if db.Error != nil || db.Statement.Schema == nil {
+		return
+	}
+
+	selectColumns, restricted := db.Statement.SelectAndOmitColumns(true, false)
+	if !restricted {
+		return
+	}
+
+	for column, v := range selectColumns {
+		rel, ok := db.Statement.Schema.Relationships.Relations[column]
+		if !v || !ok {
+			continue
 		}
 
-		for column, v := range selectColumns {
-			if !v {
-				continue
-			}
-
-			rel, ok := db.Statement.Schema.Relationships.Relations[column]
-			if !ok {
-				continue
-			}
-
-			switch rel.Type {
-			case schema.HasOne, schema.HasMany:
-				queryConds := rel.ToQueryConditions(db.Statement.Context, db.Statement.ReflectValue)
-				modelValue := reflect.New(rel.FieldSchema.ModelType).Interface()
-				tx := db.Session(&ormy.Session{NewDB: true}).Model(modelValue)
-				withoutConditions := false
-				if db.Statement.Unscoped {
-					tx = tx.Unscoped()
-				}
-
-				if len(db.Statement.Selects) > 0 {
-					selects := make([]string, 0, len(db.Statement.Selects))
-					for _, s := range db.Statement.Selects {
-						if s == clause.Associations {
-							selects = append(selects, s)
-						} else if columnPrefix := column + "."; strings.HasPrefix(s, columnPrefix) {
-							selects = append(selects, strings.TrimPrefix(s, columnPrefix))
-						}
-					}
-
-					if len(selects) > 0 {
-						tx = tx.Select(selects)
-					}
-				}
-
-				for _, cond := range queryConds {
-					if c, ok := cond.(clause.IN); ok && len(c.Values) == 0 {
-						withoutConditions = true
-						break
-					}
-				}
-
-				if !withoutConditions && db.AddError(tx.Clauses(clause.Where{Exprs: queryConds}).Delete(modelValue).Error) != nil {
-					return
-				}
-			case schema.Many2Many:
-				var (
-					queryConds     = make([]clause.Expression, 0, len(rel.References))
-					foreignFields  = make([]*schema.Field, 0, len(rel.References))
-					relForeignKeys = make([]string, 0, len(rel.References))
-					modelValue     = reflect.New(rel.JoinTable.ModelType).Interface()
-					table          = rel.JoinTable.Table
-					tx             = db.Session(&ormy.Session{NewDB: true}).Model(modelValue).Table(table)
-				)
-
-				for _, ref := range rel.References {
-					if ref.OwnPrimaryKey {
-						foreignFields = append(foreignFields, ref.PrimaryKey)
-						relForeignKeys = append(relForeignKeys, ref.ForeignKey.DBName)
-					} else if ref.PrimaryValue != "" {
-						queryConds = append(queryConds, clause.Eq{
-							Column: clause.Column{Table: rel.JoinTable.Table, Name: ref.ForeignKey.DBName},
-							Value:  ref.PrimaryValue,
-						})
-					}
-				}
-
-				_, foreignValues := schema.GetIdentityFieldValuesMap(db.Statement.Context, db.Statement.ReflectValue, foreignFields)
-				column, values := schema.ToQueryValues(table, relForeignKeys, foreignValues)
-				queryConds = append(queryConds, clause.IN{Column: column, Values: values})
-
-				if db.AddError(tx.Clauses(clause.Where{Exprs: queryConds}).Delete(modelValue).Error) != nil {
-					return
-				}
-			}
+		var err error
+		switch rel.Type {
+		case schema.HasOne, schema.HasMany:
+			err = deleteRelated(db, rel, column)
+		case schema.Many2Many:
+			err = deleteJoinRecords(db, rel)
+		}
+		if err != nil {
+			return
 		}
 	}
 }
 
-//nolint:cyclop // inherited from gorm, to be split in #74
+// deleteRelated deletes the related records of a has one or has many relation, selected as column.
+func deleteRelated(db *ormy.DB, rel *schema.Relationship, column string) error {
+	queryConds := rel.ToQueryConditions(db.Statement.Context, db.Statement.ReflectValue)
+	for _, cond := range queryConds {
+		if c, ok := cond.(clause.IN); ok && len(c.Values) == 0 {
+			return nil
+		}
+	}
+
+	modelValue := reflect.New(rel.FieldSchema.ModelType).Interface()
+	tx := db.Session(&ormy.Session{NewDB: true}).Model(modelValue)
+	if db.Statement.Unscoped {
+		tx = tx.Unscoped()
+	}
+	if selects := nestedSelects(db.Statement.Selects, column+"."); len(selects) > 0 {
+		tx = tx.Select(selects)
+	}
+
+	return db.AddError(tx.Clauses(clause.Where{Exprs: queryConds}).Delete(modelValue).Error)
+}
+
+// nestedSelects returns the selects that apply to one relation, given its "Name." prefix.
+func nestedSelects(selects []string, prefix string) []string {
+	nested := make([]string, 0, len(selects))
+	for _, s := range selects {
+		if s == clause.Associations {
+			nested = append(nested, s)
+		} else if name, ok := strings.CutPrefix(s, prefix); ok {
+			nested = append(nested, name)
+		}
+	}
+	return nested
+}
+
+// deleteJoinRecords deletes the join table's records of a many to many relation, not the related records.
+func deleteJoinRecords(db *ormy.DB, rel *schema.Relationship) error {
+	var (
+		queryConds     = make([]clause.Expression, 0, len(rel.References))
+		foreignFields  = make([]*schema.Field, 0, len(rel.References))
+		relForeignKeys = make([]string, 0, len(rel.References))
+		modelValue     = reflect.New(rel.JoinTable.ModelType).Interface()
+		table          = rel.JoinTable.Table
+		tx             = db.Session(&ormy.Session{NewDB: true}).Model(modelValue).Table(table)
+	)
+
+	for _, ref := range rel.References {
+		if ref.OwnPrimaryKey {
+			foreignFields = append(foreignFields, ref.PrimaryKey)
+			relForeignKeys = append(relForeignKeys, ref.ForeignKey.DBName)
+		} else if ref.PrimaryValue != "" {
+			queryConds = append(queryConds, clause.Eq{
+				Column: clause.Column{Table: rel.JoinTable.Table, Name: ref.ForeignKey.DBName},
+				Value:  ref.PrimaryValue,
+			})
+		}
+	}
+
+	_, foreignValues := schema.GetIdentityFieldValuesMap(db.Statement.Context, db.Statement.ReflectValue, foreignFields)
+	column, values := schema.ToQueryValues(table, relForeignKeys, foreignValues)
+	queryConds = append(queryConds, clause.IN{Column: column, Values: values})
+
+	return db.AddError(tx.Clauses(clause.Where{Exprs: queryConds}).Delete(modelValue).Error)
+}
+
 func Delete(config *Config) func(db *ormy.DB) {
 	supportReturning := utils.Contains(config.DeleteClauses, "RETURNING")
 
@@ -126,65 +132,57 @@ func Delete(config *Config) func(db *ormy.DB) {
 		}
 
 		if db.Statement.SQL.Len() == 0 {
-			db.Statement.SQL.Grow(100)
-			db.Statement.AddClauseIfNotExists(clause.Delete{})
-
-			if db.Statement.Schema != nil {
-				_, queryValues := schema.GetIdentityFieldValuesMap(db.Statement.Context, db.Statement.ReflectValue, db.Statement.Schema.PrimaryFields)
-				column, values := schema.ToQueryValues(db.Statement.Table, db.Statement.Schema.PrimaryFieldDBNames, queryValues)
-
-				if len(values) > 0 {
-					db.Statement.AddConditions(clause.IN{Column: column, Values: values})
-				}
-
-				if db.Statement.ReflectValue.CanAddr() && db.Statement.Dest != db.Statement.Model && db.Statement.Model != nil {
-					_, queryValues = schema.GetIdentityFieldValuesMap(db.Statement.Context, reflect.ValueOf(db.Statement.Model), db.Statement.Schema.PrimaryFields)
-					column, values = schema.ToQueryValues(db.Statement.Table, db.Statement.Schema.PrimaryFieldDBNames, queryValues)
-
-					if len(values) > 0 {
-						db.Statement.AddConditions(clause.IN{Column: column, Values: values})
-					}
-				}
-			}
-
-			db.Statement.AddClauseIfNotExists(clause.From{})
-
-			db.Statement.Build(db.Statement.BuildClauses...)
+			buildDelete(db.Statement)
 		}
 
 		checkMissingWhereConditions(db)
 
-		if !db.DryRun && db.Error == nil {
-			ok, mode := hasReturning(db, supportReturning)
-			if !ok {
-				result, err := db.Statement.ConnPool.ExecContext(db.Statement.Context, db.Statement.SQLForExecution(), db.Statement.Vars...)
+		if db.DryRun || db.Error != nil {
+			return
+		}
 
-				if db.AddError(err) == nil {
-					db.RowsAffected, _ = result.RowsAffected()
-
-					if db.Statement.Result != nil {
-						db.Statement.Result.Result = result
-						db.Statement.Result.RowsAffected = db.RowsAffected
-					}
-				}
-
-				return
-			}
-
-			if rows, err := db.Statement.ConnPool.QueryContext(db.Statement.Context, db.Statement.SQLForExecution(), db.Statement.Vars...); db.AddError(err) == nil {
-				defer func() {
-					if err := rows.Close(); err != nil {
-						_ = db.AddError(err)
-					}
-				}()
-
+		if ok, mode := hasReturning(db, supportReturning); ok {
+			queryReturning(db, func(rows *sql.Rows) {
 				ormy.Scan(rows, db, mode)
+			})
+			return
+		}
 
-				if db.Statement.Result != nil {
-					db.Statement.Result.RowsAffected = db.RowsAffected
-				}
+		result, err := db.Statement.ConnPool.ExecContext(db.Statement.Context, db.Statement.SQLForExecution(), db.Statement.Vars...)
+		if db.AddError(err) == nil {
+			db.RowsAffected, _ = result.RowsAffected()
+
+			if db.Statement.Result != nil {
+				db.Statement.Result.Result = result
+				db.Statement.Result.RowsAffected = db.RowsAffected
 			}
 		}
+	}
+}
+
+func buildDelete(stmt *ormy.Statement) {
+	stmt.SQL.Grow(100)
+	stmt.AddClauseIfNotExists(clause.Delete{})
+
+	if stmt.Schema != nil {
+		addPrimaryKeyConditions(stmt, stmt.ReflectValue)
+		if stmt.ReflectValue.CanAddr() && stmt.Dest != stmt.Model && stmt.Model != nil {
+			addPrimaryKeyConditions(stmt, reflect.ValueOf(stmt.Model))
+		}
+	}
+
+	stmt.AddClauseIfNotExists(clause.From{})
+
+	stmt.Build(stmt.BuildClauses...)
+}
+
+// addPrimaryKeyConditions limits the statement to the records in value that have a primary key, if any does.
+func addPrimaryKeyConditions(stmt *ormy.Statement, value reflect.Value) {
+	_, queryValues := schema.GetIdentityFieldValuesMap(stmt.Context, value, stmt.Schema.PrimaryFields)
+	column, values := schema.ToQueryValues(stmt.Table, stmt.Schema.PrimaryFieldDBNames, queryValues)
+
+	if len(values) > 0 {
+		stmt.AddConditions(clause.IN{Column: column, Values: values})
 	}
 }
 
