@@ -82,6 +82,24 @@ SQL Server procedure names are passed through unchanged so the driver can bind a
 PostgreSQL and MySQL group these queries across callers. Aggregated statistics
 can show a single example or omit the comment, so use individual query logs for attribution.
 
+### Catching SQL injection
+
+`ormyvet` reports SQL that isn't a constant string in calls such as `Raw`, `Where`, `Order` and `First`. It checks code that uses ormy or gorm:
+
+```sh
+go install github.com/ormy-go/ormy/cmd/ormyvet@latest
+go vet -vettool=$(which ormyvet) ./...
+```
+
+```go
+db.Raw("SELECT * FROM users WHERE name = ?", name) // fine
+db.Raw("SELECT * FROM users WHERE name = '" + name + "'") // reported
+db.First(&user, id) // reported when id is a string: it runs as SQL unless it is a number
+db.Order(column) //ormyvet:ignore column comes from an allowlist
+```
+
+The comment goes on the line of the SQL argument, or alone on the line above it. `ormyvet` looks at arguments of a string type only: it doesn't see SQL inside a `[]string`, an `interface{}` variable or a `clause.Expr{SQL: ...}` literal.
+
 ## Contributing
 
 Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run the tests and open a pull request, and [SECURITY.md](SECURITY.md) how to report a vulnerability privately. Issues labeled [good first issue](https://github.com/ormy-go/ormy/labels/good%20first%20issue) are a good place to start.
