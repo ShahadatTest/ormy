@@ -44,6 +44,17 @@ jobs:
           go-version: ${{ matrix.go }}
       - run: go test -race -count=1 ./...
 
+  ormyvet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: cmd/ormyvet/go.sum
+      - run: go test -race -count=1 ./...
+        working-directory: cmd/ormyvet # its own module, so ormy doesn't depend on x/tools
+
   sqlite:
     runs-on: ubuntu-latest
     steps:
