@@ -130,6 +130,16 @@ func TestWhere(t *testing.T) {
 			[]interface{}{"1", 18, 100},
 		},
 		{
+			[]clause.Interface{clause.Select{}, clause.From{}, clause.Where{
+				Exprs: []clause.Expression{clause.Not(clause.And(
+					clause.Eq{Column: "name", Value: "jinzhu"},
+					clause.Expr{SQL: "age > ? OR age IS NULL", Vars: []interface{}{18}},
+				))},
+			}},
+			"SELECT * FROM `users` WHERE NOT (`name` = ? AND (age > ? OR age IS NULL))",
+			[]interface{}{"jinzhu", 18},
+		},
+		{
 			// AND or OR next to a line break or a tab counts as one next to a space (#94).
 			[]clause.Interface{clause.Select{}, clause.From{}, clause.Where{
 				Exprs: []clause.Expression{

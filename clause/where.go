@@ -150,7 +150,7 @@ func Not(exprs ...Expression) Expression {
 		return nil
 	}
 	if len(exprs) == 1 {
-		if andCondition, ok := exprs[0].(AndConditions); ok {
+		if andCondition, ok := exprs[0].(AndConditions); ok && len(andCondition.Exprs) == 1 {
 			exprs = andCondition.Exprs
 		}
 	}

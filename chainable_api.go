@@ -221,6 +221,19 @@ func (db *DB) Where(query interface{}, args ...interface{}) (tx *DB) {
 func (db *DB) Not(query interface{}, args ...interface{}) (tx *DB) {
 	tx = db.getInstance()
 	if conds := tx.Statement.BuildCondition(query, args...); len(conds) > 0 {
+		// BuildCondition groups map and struct fields implicitly. Keep their
+		// per-field negation, but preserve groups supplied by the caller.
+		switch v := query.(type) {
+		case *DB, clause.Expression:
+		case []clause.Expression:
+			if len(args) == 0 {
+				conds = v
+			}
+		default:
+			if group, ok := conds[0].(clause.AndConditions); ok && len(conds) == 1 {
+				conds = group.Exprs
+			}
+		}
 		tx.Statement.AddClause(clause.Where{Exprs: []clause.Expression{clause.Not(conds...)}})
 	}
 	return

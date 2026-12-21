@@ -1729,3 +1729,38 @@ func TestConditionWithOrNextToLineBreakIsGrouped(t *testing.T) {
 		t.Fatalf("codes = %v, want %v", got, want)
 	}
 }
+
+func TestNotNegatesWholeAndGroup(t *testing.T) {
+	users := []User{{Name: "not-group-a", Age: 2}, {Name: "not-group-b", Age: 2}, {Name: "not-group-a", Age: 3}}
+	if err := DB.Create(&users).Error; err != nil {
+		t.Fatal(err)
+	}
+	ids := []uint{users[0].ID, users[1].ID, users[2].ID}
+	t.Cleanup(func() { DB.Unscoped().Delete(&User{}, ids) })
+
+	for name, query := range map[string]*ormy.DB{
+		"clause": DB.Where(clause.Not(clause.And(
+			clause.Eq{Column: "name", Value: users[0].Name},
+			clause.Neq{Column: "age", Value: 3},
+		))),
+		"nested": DB.Not(DB.Where(map[string]any{"name": users[0].Name}).Where(map[string]any{"age": 2})),
+	} {
+		var got []uint
+		if err := query.Model(&User{}).Where("id IN ?", ids).Order("id").Pluck("id", &got).Error; err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, ids[1:]) {
+			t.Errorf("%s: got %v, want %v", name, got, ids[1:])
+		}
+	}
+
+	// A list of separate expressions still negates each member.
+	var count int64
+	err := DB.Model(&User{}).Where("id IN ?", ids).Not([]clause.Expression{
+		clause.Eq{Column: "name", Value: users[0].Name},
+		clause.Eq{Column: "age", Value: 2},
+	}).Count(&count).Error
+	if err != nil || count != 0 {
+		t.Fatalf("separate expressions: count = %d, err = %v", count, err)
+	}
+}
