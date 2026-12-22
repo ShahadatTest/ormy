@@ -36,6 +36,25 @@ func TestExpr(t *testing.T) {
 	}
 }
 
+func TestRawSlicePointer(t *testing.T) {
+	ids := []uint{1, 2}
+	query := db.Session(&ormy.Session{DryRun: true}).Raw("SELECT id FROM users WHERE id IN (?)", &ids)
+	if got := query.Statement.SQL.String(); got != "SELECT id FROM users WHERE id IN (?,?)" {
+		t.Errorf("SQL = %q, want two placeholders in IN", got)
+	}
+	if want := []interface{}{uint(1), uint(2)}; !reflect.DeepEqual(query.Statement.Vars, want) {
+		t.Errorf("arguments = %#v, want %#v", query.Statement.Vars, want)
+	}
+	blob := []byte{1, 2}
+	binary := db.Session(&ormy.Session{DryRun: true}).Raw("SELECT (?)", &blob).Statement
+	if got := binary.SQL.String(); got != "SELECT (?)" {
+		t.Errorf("SQL = %q, want one binary placeholder", got)
+	}
+	if want := []interface{}{&blob}; !reflect.DeepEqual(binary.Vars, want) {
+		t.Errorf("binary arguments = %#v, want %#v", binary.Vars, want)
+	}
+}
+
 func TestNamedExpr(t *testing.T) {
 	type Base struct {
 		Name2 string

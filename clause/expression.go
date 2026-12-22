@@ -177,7 +177,13 @@ func processValue(builder Builder, value interface{}) {
 		return
 	}
 
-	switch rv := reflect.ValueOf(value); rv.Kind() {
+	rv := reflect.ValueOf(value)
+	if rv.Kind() == reflect.Ptr && rv.Elem().Kind() == reflect.Slice &&
+		rv.Elem().Type().Elem() != reflect.TypeOf(byte(0)) {
+		rv = rv.Elem()
+	}
+
+	switch rv.Kind() {
 	case reflect.Slice, reflect.Array:
 		if rv.Len() == 0 {
 			builder.AddVar(builder, nil)
