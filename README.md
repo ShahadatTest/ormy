@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-ormy is a maintained fork of [gorm](https://github.com/go-gorm/gorm), the ORM library for Go. Code written for gorm works with ormy after you change the import paths, unless it uses a gorm plugin (see [Moving from gorm](#moving-from-gorm)).
+ormy is a maintained fork of [gorm](https://github.com/go-gorm/gorm), the ORM library for Go. Code written for gorm works with ormy after you change the import paths, unless it uses a gorm plugin that has no ormy version (see [Moving from gorm](#moving-from-gorm)).
 
 [![ci](https://github.com/ormy-go/ormy/actions/workflows/ci.yml/badge.svg)](https://github.com/ormy-go/ormy/actions/workflows/ci.yml)
 [![Go reference](https://pkg.go.dev/badge/github.com/ormy-go/ormy.svg)](https://pkg.go.dev/github.com/ormy-go/ormy)
@@ -30,17 +30,19 @@ As of December 1, 2026, gorm had [128 open pull requests](https://github.com/go-
 ormy keeps gorm's API, `gorm:"..."` struct tags, interfaces and setting keys. Import the root package under the name `gorm` and the rest of your code compiles unchanged:
 
 ```sh
-find . -name '*.go' -exec sed -i '' \
+find . -name '*.go' -exec sed -E -i '' \
   -e 's#"gorm.io/gorm"#gorm "github.com/ormy-go/ormy"#' \
   -e 's#"gorm.io/gorm/#"github.com/ormy-go/ormy/#' \
-  -e 's#"gorm.io/driver/#"github.com/ormy-go/#' {} +
+  -e 's#"gorm.io/driver/#"github.com/ormy-go/#' \
+  -e 's#"gorm.io/plugin/(dbresolver|soft_delete)"#"github.com/ormy-go/\1"#' \
+  -e 's#"gorm.io/(datatypes|gen|hints)(["/])#"github.com/ormy-go/\1\2#' {} +
 gofmt -w .
 go mod tidy
 ```
 
 On Linux, drop the `''` after `-i`. Run your tests before you deploy: a few fixes change behavior that code might rely on.
 
-gorm's plugins, such as gorm.io/gen and gorm.io/plugin/dbresolver, import gorm.io/gorm themselves, so they don't work with ormy yet. If your code uses one, stay on gorm for now; [#54](https://github.com/ormy-go/ormy/issues/54) tracks ormy versions of them.
+gorm's plugins import gorm.io/gorm themselves, so they need an ormy version. These have one: [dbresolver](https://github.com/ormy-go/dbresolver), [soft_delete](https://github.com/ormy-go/soft_delete), [gen](https://github.com/ormy-go/gen), [datatypes](https://github.com/ormy-go/datatypes) and [hints](https://github.com/ormy-go/hints). Run gen again after you move, so that the generated code imports ormy. If your code uses another plugin, stay on gorm for now or [open an issue](https://github.com/ormy-go/ormy/issues).
 
 ## Features
 
