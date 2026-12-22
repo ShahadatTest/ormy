@@ -71,6 +71,16 @@ func TestNamedExpr(t *testing.T) {
 		Result:       "SELECT ?::jsonb@>?::jsonb",
 		ExpectedVars: []interface{}{`{"a": 1}`, `{"a": 1, "b": 2}`},
 	}, {
+		SQL:          "SELECT ?::jsonb<@?::jsonb",
+		Vars:         []interface{}{`{"a": 1}`, `{"a": 1, "b": 2}`},
+		Result:       "SELECT ?::jsonb<@?::jsonb",
+		ExpectedVars: []interface{}{`{"a": 1}`, `{"a": 1, "b": 2}`},
+	}, {
+		SQL:          "age<@max",
+		Vars:         []interface{}{sql.Named("max", 65)},
+		Result:       "age<?",
+		ExpectedVars: []interface{}{65},
+	}, {
 		SQL:          "SELECT to_tsvector(?) @@plainto_tsquery(?)",
 		Vars:         []interface{}{"cat dog", "dog"},
 		Result:       "SELECT to_tsvector(?) @@plainto_tsquery(?)",

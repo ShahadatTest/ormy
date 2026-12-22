@@ -109,6 +109,13 @@ func (expr NamedExpr) Build(builder Builder) {
 	for i := 0; i < len(expr.SQL); i++ {
 		v := expr.SQL[i]
 		if v == '@' && !inName {
+			// In <@?, the @ completes the PostgreSQL operator. Still allow
+			// a named parameter immediately after <, as in age<@max.
+			if i > 0 && expr.SQL[i-1] == '<' && i+1 < len(expr.SQL) && expr.SQL[i+1] == '?' {
+				builder.WriteByte(v)
+				afterParenthesis = false
+				continue
+			}
 			// Keep @> and @@ ahead of the next placeholder or function, while
 			// leaving longer custom operators to the existing parser. A '?' can
 			// start a positional parameter and is excluded from the continuation.
