@@ -175,6 +175,18 @@ func TestNamedExpr(t *testing.T) {
 	}
 }
 
+func TestRawByteSliceStaysOneArgument(t *testing.T) {
+	blob := []byte{0, 1, 255}
+	for _, stmt := range []*ormy.Statement{
+		db.Session(&ormy.Session{DryRun: true}).Exec("INSERT INTO blobs (b) VALUES (?)", blob).Statement,
+		db.Session(&ormy.Session{DryRun: true}).Raw("SELECT (@blob)", sql.Named("blob", blob)).Statement,
+	} {
+		if want := []interface{}{blob}; !reflect.DeepEqual(stmt.Vars, want) {
+			t.Errorf("%q binds %#v, want one binary argument %#v", stmt.SQL.String(), stmt.Vars, want)
+		}
+	}
+}
+
 func TestExpression(t *testing.T) {
 	column := "column-name"
 	results := []struct {
