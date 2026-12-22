@@ -61,6 +61,11 @@ func TestNamedExpr(t *testing.T) {
 		Result:       "name1 = ? AND name2 = ?",
 		ExpectedVars: []interface{}{"jinzhu", "jinzhu"},
 	}, {
+		SQL:          "SELECT @value\tAS result",
+		Vars:         []interface{}{sql.Named("value", "bound")},
+		Result:       "SELECT ?\tAS result",
+		ExpectedVars: []interface{}{"bound"},
+	}, {
 		SQL:          "name1 = @name AND name2 = @@name",
 		Vars:         []interface{}{map[string]interface{}{"name": "jinzhu"}},
 		Result:       "name1 = ? AND name2 = @@name",
