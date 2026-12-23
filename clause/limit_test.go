@@ -31,6 +31,11 @@ func TestLimit(t *testing.T) {
 			[]interface{}{limit0},
 		},
 		{
+			[]clause.Interface{clause.Select{}, clause.From{}, clause.Limit{Limit: &limit10, Offset: 20}, clause.Limit{Limit: &limit0}},
+			"SELECT * FROM `users` LIMIT ? OFFSET ?",
+			[]interface{}{limit0, 20},
+		},
+		{
 			[]clause.Interface{clause.Select{}, clause.From{}, clause.Limit{Limit: &limit0}, clause.Limit{Offset: 0}},
 			"SELECT * FROM `users` LIMIT ?",
 			[]interface{}{limit0},
