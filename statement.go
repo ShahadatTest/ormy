@@ -599,7 +599,9 @@ func (stmt *Statement) clone() *Statement {
 	}
 
 	stmt.Settings.Range(func(k, v interface{}) bool {
-		newStmt.Settings.Store(k, v)
+		if _, instanceScoped := k.(instanceSettingKey); !instanceScoped {
+			newStmt.Settings.Store(k, v)
+		}
 		return true
 	})
 

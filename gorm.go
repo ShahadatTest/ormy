@@ -387,16 +387,21 @@ func (db *DB) Get(key string) (interface{}, bool) {
 	return db.Statement.Settings.Load(key)
 }
 
+type instanceSettingKey struct {
+	statement *Statement
+	name      string
+}
+
 // InstanceSet store value with key into current db instance's context
 func (db *DB) InstanceSet(key string, value interface{}) *DB {
 	tx := db.getInstance()
-	tx.Statement.Settings.Store(fmt.Sprintf("%p", tx.Statement)+key, value)
+	tx.Statement.Settings.Store(instanceSettingKey{statement: tx.Statement, name: key}, value)
 	return tx
 }
 
 // InstanceGet get value with key from current db instance's context
 func (db *DB) InstanceGet(key string) (interface{}, bool) {
-	return db.Statement.Settings.Load(fmt.Sprintf("%p", db.Statement) + key)
+	return db.Statement.Settings.Load(instanceSettingKey{statement: db.Statement, name: key})
 }
 
 // Callback returns callback manager
