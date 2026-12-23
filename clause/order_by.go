@@ -45,6 +45,11 @@ func (orderBy OrderBy) MergeClause(clause *Clause) {
 			}
 		}
 
+		if v.Expression != nil || orderBy.Expression != nil {
+			clause.Expression = OrderBy{Expression: CommaExpression{Exprs: []Expression{v, orderBy}}}
+			return
+		}
+
 		copiedColumns := make([]OrderByColumn, len(v.Columns))
 		copy(copiedColumns, v.Columns)
 		orderBy.Columns = append(copiedColumns, orderBy.Columns...)

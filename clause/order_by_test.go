@@ -2,10 +2,27 @@ package clause_test
 
 import (
 	"fmt"
+	"reflect"
 	"testing"
 
+	"github.com/ormy-go/ormy"
 	"github.com/ormy-go/ormy/clause"
+	"github.com/ormy-go/ormy/utils/tests"
 )
+
+func TestFirstKeepsOrderExpression(t *testing.T) {
+	order := clause.OrderBy{Expression: clause.Expr{
+		SQL: "CASE WHEN name = ? THEN 0 ELSE 1 END", Vars: []any{"b"},
+	}}
+	query := db.Session(&ormy.Session{DryRun: true}).Order(order).First(&tests.User{})
+	const want = "SELECT * FROM `users` WHERE `users`.`deleted_at` IS NULL ORDER BY CASE WHEN name = ? THEN 0 ELSE 1 END, `users`.`id` LIMIT ?"
+	if got := query.Statement.SQL.String(); got != want {
+		t.Errorf("First SQL = %q, want %q", got, want)
+	}
+	if wantVars := []any{"b", 1}; !reflect.DeepEqual(query.Statement.Vars, wantVars) {
+		t.Errorf("First vars = %v, want %v", query.Statement.Vars, wantVars)
+	}
+}
 
 func TestOrderBy(t *testing.T) {
 	results := []struct {
