@@ -272,12 +272,24 @@ func joins(db *DB, joinType clause.JoinType, query string, args ...interface{}) 
 	tx = db.getInstance()
 
 	if len(args) == 1 {
-		if db, ok := args[0].(*DB); ok {
-			j := join{
-				Name: query, Conds: args, Selects: db.Statement.Selects,
-				Omits: db.Statement.Omits, JoinType: joinType,
+		if conditions, ok := args[0].(*DB); ok {
+			if len(conditions.Statement.scopes) > 0 {
+				// Resolve the scopes on a copy so another join can reuse the condition.
+				conditions = conditions.Session(&Session{Initialized: true})
+				for len(conditions.Statement.scopes) > 0 && conditions.Error == nil {
+					conditions = conditions.executeScopes()
+				}
+				if conditions.Error != nil {
+					tx.AddError(conditions.Error)
+					return
+				}
+				args = []interface{}{conditions}
 			}
-			if where, ok := db.Statement.Clauses["WHERE"].Expression.(clause.Where); ok {
+			j := join{
+				Name: query, Conds: args, Selects: conditions.Statement.Selects,
+				Omits: conditions.Statement.Omits, JoinType: joinType,
+			}
+			if where, ok := conditions.Statement.Clauses["WHERE"].Expression.(clause.Where); ok {
 				j.On = &where
 			}
 			tx.Statement.Joins = append(tx.Statement.Joins, j)
